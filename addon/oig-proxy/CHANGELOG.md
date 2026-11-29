@@ -1,5 +1,29 @@
 <!-- markdownlint-disable MD025 -->
 
+# 2.2.0-rc.12
+
+> **Experimentální lokální ovládání OIG Boxu.** Nastavení měníte na vlastní
+> odpovědnost. Před aktualizací si zazálohujte doplněk. Každou změnu nejdřív
+> vyzkoušejte ručně a ověřte výsledek na svém boxu. Home Assistant se
+> zapnutými automatickými aktualizacemi může tuto verzi nainstalovat sám.
+
+- **Nová data v OIG Cloudu.** Jakmile je spojení zpět, proxy předává nová
+  měření rovnou. Cloudový graf se může aktualizovat, i když se historie
+  z výpadku ještě doplňuje.
+- **Doposílání historie po výpadku.** Po dvou neúspěšných pokusech proxy
+  vyřadí danou archivní položku a pokračuje další. Limit platí i po restartu.
+  Pokud měření v grafu chybí, důvod vyřazení najdete v protokolu doplňku.
+- **Návrat z místního režimu.** Pokud se hybridní proxy po výpadku cloudu
+  přepne na místní obsluhu a box na spojení nedodá první úplný rámec,
+  proxy po nastaveném limitu spojení uvolní. Box se může připojit znovu.
+- **Potvrzení nastavení.** Když box sám ukončí FMT, proxy už nevyžaduje
+  potvrzení staré hodnoty. Diagnostika také rozliší chybějící potvrzení
+  příkazu od případu, kdy ho box přijal, ale výslednou hodnotu neohlásil
+  v události. Telemetrie zaznamenává stav ověření místního zápisu a jeho důvod.
+
+[Režimy proxy a doposílání historie](https://github.com/Muriel2Horak/oig-proxy/blob/2.2.0-rc.12/docs/v2/proxy_modes.md)
+[Návod k ovládání v Home Assistantu](https://github.com/Muriel2Horak/oig-proxy/blob/2.2.0-rc.12/docs/v2/local-control.md)
+
 # 2.2.0-rc.11
 
 > **Experimentální lokální ovládání OIG Boxu.** Nastavení měníte na vlastní

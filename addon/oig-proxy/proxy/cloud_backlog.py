@@ -22,6 +22,7 @@ class BacklogEntry:
     sequence: int
     device_id: str
     frame: bytes
+    attempts: int = 0
 
 
 class CloudBacklog:
@@ -69,6 +70,14 @@ class CloudBacklog:
     async def oldest(self, device_id: str) -> BacklogEntry | None:
         """Read a device's oldest frame without removing it."""
         return await self._run(lambda: self._oldest(device_id))
+
+    async def reserve_attempt(self, device_id: str, sequence: int, limit: int) -> int | None:
+        """Commit a scoped FIFO-head attempt before the caller starts network I/O."""
+        return await self._run(lambda: self._reserve_attempt(device_id, sequence, limit))
+
+    async def discard(self, device_id: str, sequence: int) -> bool:
+        """Retire only this device's exact FIFO head, keeping pending state consistent."""
+        return await self.acknowledge(device_id, sequence)
 
     async def acknowledge(self, device_id: str, sequence: int) -> bool:
         """Remove only the acknowledged head of the specified device's FIFO."""
@@ -126,25 +135,38 @@ class CloudBacklog:
         connection = sqlite3.connect(self._path, check_same_thread=False)
         try:
             connection.execute("PRAGMA synchronous=FULL")
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS cloud_backlog (
-                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-                    device_id TEXT NOT NULL,
-                    frame BLOB NOT NULL,
-                    frame_key BLOB NOT NULL,
-                    UNIQUE (device_id, frame_key)
-                )
-            """)
-            connection.execute("""
-                CREATE INDEX IF NOT EXISTS cloud_backlog_device_sequence ON cloud_backlog (device_id, sequence)
-            """)
-            devices = connection.execute("SELECT DISTINCT device_id FROM cloud_backlog")
-            queued_devices = {device for (device,) in devices}
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute("""
+                    CREATE TABLE IF NOT EXISTS cloud_backlog (
+                        sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                        device_id TEXT NOT NULL,
+                        frame BLOB NOT NULL,
+                        frame_key BLOB NOT NULL,
+                        attempts INTEGER NOT NULL DEFAULT 0,
+                        UNIQUE (device_id, frame_key)
+                    )
+                """)
+                self._migrate_attempts(connection)
+                connection.execute("""
+                    CREATE INDEX IF NOT EXISTS cloud_backlog_device_sequence ON cloud_backlog (device_id, sequence)
+                """)
+                devices = connection.execute("SELECT DISTINCT device_id FROM cloud_backlog")
+                queued_devices = {device for (device,) in devices}
         except sqlite3.Error:
             connection.close()
             raise
         self._connection = connection
         return queued_devices
+
+    @staticmethod
+    def _migrate_attempts(connection: sqlite3.Connection) -> None:
+        """Append durable bookkeeping without rebuilding legacy rows or indexes."""
+        columns = connection.execute("PRAGMA table_info(cloud_backlog)").fetchall()
+        if not any(column[1] == "attempts" for column in columns):
+            connection.execute(
+                "ALTER TABLE cloud_backlog ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+            )
 
     def _close(self) -> None:
         if self._connection is not None:
@@ -158,11 +180,29 @@ class CloudBacklog:
                 INSERT INTO cloud_backlog (device_id, frame, frame_key)
                 VALUES (?, ?, ?) ON CONFLICT (device_id, frame_key) DO NOTHING
             """, (device_id, frame, frame.rstrip(b"\r\n")))
+
     def _oldest(self, device_id: str) -> BacklogEntry | None:
         row = self._db().execute("""
-            SELECT sequence, device_id, frame FROM cloud_backlog WHERE device_id = ? ORDER BY sequence LIMIT 1
+            SELECT sequence, device_id, frame, attempts FROM cloud_backlog
+            WHERE device_id = ? ORDER BY sequence LIMIT 1
         """, (device_id,)).fetchone()
         return BacklogEntry(*row) if row is not None else None
+
+    def _reserve_attempt(self, device_id: str, sequence: int, limit: int) -> int | None:
+        connection = self._db()
+        with connection:
+            updated = connection.execute("""
+                UPDATE cloud_backlog SET attempts = attempts + 1
+                WHERE device_id = ? AND sequence = ? AND attempts < ?
+                  AND sequence = (SELECT MIN(sequence) FROM cloud_backlog WHERE device_id = ?)
+            """, (device_id, sequence, limit, device_id)).rowcount
+            if updated != 1:
+                return None
+            row = connection.execute(
+                "SELECT attempts FROM cloud_backlog WHERE device_id = ? AND sequence = ?",
+                (device_id, sequence),
+            ).fetchone()
+        return int(row[0])
 
     def _acknowledge(self, device_id: str, sequence: int) -> tuple[bool, bool]:
         connection = self._db()

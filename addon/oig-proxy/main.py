@@ -103,6 +103,14 @@ class ProxyApp:
     def _box_control_enabled(self) -> bool:
         return getattr(self.config, "control_mqtt_enabled", False) is True
 
+    def _control_ver_profile_status(self) -> ProfileStatus:
+        if not self._box_control_enabled():
+            return ProfileStatus(None, "control_disabled", 0)
+        device_id = self.device_id_manager.device_id if self.device_id_manager is not None else None
+        if not device_id or self.twin_delivery is None:
+            return ProfileStatus(None, "waiting_for_box", 0)
+        return self.twin_delivery.profile_status(device_id)
+
     async def startup(self) -> bool:
         """Execute startup sequence. Returns True if successful."""
         logger.info("OIG Proxy v2 starting up...")
@@ -196,6 +204,7 @@ class ProxyApp:
                 consume_set_commands=lambda: self._consume_twin_commands(),
                 get_background_tasks=lambda: self._tasks,
             )
+            self.telemetry_collector.bind_ver_profile_status(self._control_ver_profile_status)
             self.telemetry_collector.init()
 
         twin_delivery = TwinDelivery(
@@ -234,10 +243,7 @@ class ProxyApp:
                 initial_device_id=device_id,
                 get_control_inflight=self._control_inflight_snapshot,
                 get_control_queue_len=lambda: self.twin_queue.size() if self.twin_queue else 0,
-                get_ver_profile_status=lambda: (
-                    twin_delivery.profile_status(device_id_manager.device_id or "")
-                    if self._box_control_enabled() else ProfileStatus(None, "control_disabled", 0)
-                ),
+                get_ver_profile_status=self._control_ver_profile_status,
             )
             self._drain_setting_results()
             status_task = asyncio.create_task(
@@ -318,7 +324,10 @@ class ProxyApp:
             frame_capture=self.frame_capture,
             telemetry_collector=self.telemetry_collector,
             device_id_provider=lambda: device_id_manager.device_id,
-            request_readback=lambda: self._admit_parameter_refresh("missing native readback"),
+            request_readback=(
+                (lambda: self._admit_parameter_refresh("missing native readback"))
+                if self._box_control_enabled() else None
+            ),
             on_phase_confirmation=self._on_phase_confirmation,
         )
         self.proxy.configure_parameter_readback(

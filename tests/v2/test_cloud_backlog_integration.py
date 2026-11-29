@@ -51,11 +51,14 @@ async def box_connection(port):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode, recovering", [("online", False), ("hybrid", False), ("hybrid", True)],
+)
 # pylint: disable=too-many-statements
-async def test_cloud_backlog_survives_restart_and_drains_in_order(
-    make_config, tmp_path, monkeypatch,
+async def test_cloud_backlog_survives_restart_without_blocking_online_measurements(
+    make_config, tmp_path, monkeypatch, mode, recovering,
 ):
-    """New data stays behind a NACKed head, while native poll traffic passes through."""
+    """Real Cloud replies reach new measurements while an older replay waits or receives NACK."""
     monkeypatch.setattr("proxy.server.resolve_a_record", lambda *_: "127.0.0.1")
     monkeypatch.setattr("proxy.server.CLOUD_REPLAY_INTERVAL_S", 0.10, raising=False)
     first, second, third, current = (measurement(i) for i in range(1, 5))
@@ -63,8 +66,10 @@ async def test_cloud_backlog_survives_restart_and_drains_in_order(
     legacy = build_frame(
         "<Result>Weather</Result><Humidity>7</Humidity><Humidity>8</Humidity>",
     ).encode()
+    live_ack = build_frame("<Result>ACK</Result><ToDo>GetActual</ToDo>").encode()
     upstream_frames = asyncio.Queue()
-    gates = [asyncio.Event() for _ in range(4)]
+    replay_frames = asyncio.Queue()
+    gates = [asyncio.Event() for _ in range(3)]
     finish_cloud_partial = asyncio.Event()
     sent_at: list[float] = []
 
@@ -72,10 +77,10 @@ async def test_cloud_backlog_survives_restart_and_drains_in_order(
         try:
             while True:
                 frame = await read_frame(reader)
-                if frame in {first, second, third}:
+                if frame in {first, second}:
                     index = len(sent_at)
                     sent_at.append(asyncio.get_running_loop().time())
-                    await upstream_frames.put(frame)
+                    await replay_frames.put(frame)
                     await gates[index].wait()
                     reply = NACK if index == 0 else ACK
                 else:
@@ -83,11 +88,12 @@ async def test_cloud_backlog_survives_restart_and_drains_in_order(
                     if frame == poll:
                         writer.write(legacy + ACK[:13])
                         await writer.drain()
+                        await upstream_frames.put(await read_frame(reader))
                         await finish_cloud_partial.wait()
-                        writer.write(ACK[13:])
+                        writer.write(ACK[13:] + live_ack)
                         await writer.drain()
                         continue
-                    reply = ACK
+                    reply = live_ack
                 writer.write(reply[:13])
                 await writer.drain()
                 await asyncio.sleep(0)
@@ -105,41 +111,58 @@ async def test_cloud_backlog_survives_restart_and_drains_in_order(
         cloud_backlog_path=str(tmp_path / "cloud.db"),
     )
     try:
-        async with running_proxy(config) as (_, port), box_connection(port) as (reader, writer):
-            writer.write(first + second)
-            await writer.drain()
-            assert await read_frame(reader) == ACK
-            assert await read_frame(reader) == ACK
-            assert upstream_frames.empty()
-        config.proxy_mode = "hybrid"
-        async with running_proxy(config) as (_, port), box_connection(port) as (reader, writer):
-            assert await asyncio.wait_for(upstream_frames.get(), 2) == first
-            writer.write(poll + third[:45])
-            await writer.drain()
-            await asyncio.sleep(0)
-            writer.write(third[45:])
-            await writer.drain()
-            assert await read_frame(reader) == legacy
-            assert await asyncio.wait_for(reader.readexactly(13), 2) == ACK[:13]
-            with pytest.raises(asyncio.TimeoutError):
-                await asyncio.wait_for(reader.readexactly(1), 0.05)
-            finish_cloud_partial.set()
-            assert ACK[:13] + await read_frame(reader) == ACK
-            assert await read_frame(reader) == ACK
-            assert await asyncio.wait_for(upstream_frames.get(), 2) == poll
-            for index, frame in enumerate((first, second, third)):
-                gates[index].set()
-                assert await asyncio.wait_for(upstream_frames.get(), 2) == frame
-            gates[3].set()
-            await asyncio.sleep(0.05)
-            assert all(later - earlier >= 0.09 for earlier, later in zip(sent_at, sent_at[1:]))
-            writer.write(current)
-            await writer.drain()
-            assert await asyncio.wait_for(upstream_frames.get(), 2) == current
-            assert await read_frame(reader) == ACK
+        async with running_proxy(config) as (_, port):
+            async with box_connection(port) as (reader, writer):
+                writer.write(first + second)
+                await writer.drain()
+                assert await read_frame(reader) == ACK
+                assert await read_frame(reader) == ACK
+                assert upstream_frames.empty()
+        config.proxy_mode = mode
+        config.hybrid_retry_interval = 0
+        async with running_proxy(config) as (proxy, port):
+            assert await asyncio.wait_for(replay_frames.get(), 2) == first
+            if recovering:
+                proxy.mode_manager.record_failure("isolated recovery fixture")
+            async with box_connection(port) as (reader, writer):
+                if recovering:
+                    async with asyncio.timeout(2):
+                        while proxy._hybrid_probe is None:
+                            await asyncio.sleep(0)
+                writer.write(third[:45])
+                await writer.drain()
+                await asyncio.sleep(0)
+                writer.write(third[45:])
+                await writer.drain()
+                assert await asyncio.wait_for(upstream_frames.get(), 2) == third
+                assert await read_frame(reader) == live_ack
+                assert not gates[0].is_set()
+                assert (await proxy._cloud_backlog.oldest(DEVICE)).frame == first
+                writer.write(poll + current[:45])
+                await writer.drain()
+                await asyncio.sleep(0)
+                writer.write(current[45:])
+                await writer.drain()
+                assert await read_frame(reader) == legacy
+                assert await asyncio.wait_for(reader.readexactly(13), 2) == ACK[:13]
+                assert await asyncio.wait_for(upstream_frames.get(), 2) == poll
+                assert await asyncio.wait_for(upstream_frames.get(), 2) == current
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(reader.readexactly(1), 0.05)
+                finish_cloud_partial.set()
+                assert ACK[:13] + await read_frame(reader) == ACK
+                assert await read_frame(reader) == live_ack
+                for index, frame in enumerate((first, second)):
+                    gates[index].set()
+                    assert await asyncio.wait_for(replay_frames.get(), 2) == frame
+                gates[2].set()
+                async with asyncio.timeout(2):
+                    while proxy._cloud_backlog.pending:
+                        await asyncio.sleep(0)
+                assert all(later - earlier >= 0.09 for earlier, later in zip(sent_at, sent_at[1:]))
         async with running_proxy(config):
             await asyncio.sleep(0.15)
-            assert upstream_frames.empty()
+            assert replay_frames.empty() and upstream_frames.empty()
     finally:
         for gate in gates:
             gate.set()
@@ -150,7 +173,7 @@ async def test_cloud_backlog_survives_restart_and_drains_in_order(
 
 @pytest.mark.asyncio
 async def test_local_history_is_durable_before_slow_observation(make_config, tmp_path, monkeypatch):
-    """A suspended telemetry callback cannot let fresh Cloud history pass the old row."""
+    """Commit local history before observation, while a later Cloud stream passes new data."""
     monkeypatch.setattr("proxy.server.resolve_a_record", lambda *_: "127.0.0.1")
     monkeypatch.setattr("proxy.server.CLOUD_REPLAY_INTERVAL_S", 0.10)
     first, second = measurement(1), measurement(2)
@@ -184,27 +207,70 @@ async def test_local_history_is_durable_before_slow_observation(make_config, tmp
         cloud_backlog_path=str(tmp_path / "cloud.db"),
     )
     try:
-        async with (
-            running_proxy(config, on_frame=observe) as (proxy, port),
-            box_connection(port) as (_, writer),
-        ):
-            writer.write(first)
-            await writer.drain()
-            await asyncio.wait_for(observing.wait(), 2)
-            assert proxy._cloud_backlog.pending
-            assert await proxy.apply_configured_mode("hybrid")
-            async with box_connection(port) as (reader, next_writer):
-                next_writer.write(second)
-                await next_writer.drain()
-                assert await read_frame(reader) == ACK
+        async with running_proxy(config, on_frame=observe) as (proxy, port):
+            async with box_connection(port) as (_, writer):
+                writer.write(first)
+                await writer.drain()
+                await asyncio.wait_for(observing.wait(), 2)
+                assert proxy._cloud_backlog.pending
+                assert await proxy.apply_configured_mode("hybrid")
                 assert await asyncio.wait_for(observed_cloud.get(), 2) == first
-                assert observed_cloud.empty()
-                prior_ack.set()
-                assert await asyncio.wait_for(observed_cloud.get(), 2) == second
-            finish.set()
+                async with box_connection(port) as (reader, next_writer):
+                    next_writer.write(second)
+                    await next_writer.drain()
+                    assert await asyncio.wait_for(observed_cloud.get(), 2) == second
+                    assert await read_frame(reader) == ACK
+                    assert not prior_ack.is_set()
+                    assert (await proxy._cloud_backlog.oldest(DEVICE)).frame == first
+                    prior_ack.set()
+                finish.set()
     finally:
         prior_ack.set()
         finish.set()
+        cloud.close()
+        await cloud.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_online_history_reaches_cloud_before_observer_is_cancelled(
+    make_config, tmp_path, monkeypatch,
+):
+    """A slow local observer cannot swallow a complete history frame when Cloud closes."""
+    monkeypatch.setattr("proxy.server.resolve_a_record", lambda *_: "127.0.0.1")
+    frame = measurement(1)
+    observing = asyncio.Event()
+    cancelled = asyncio.Event()
+    upstream_frames = asyncio.Queue()
+
+    async def observe(_frame):
+        observing.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    async def upstream(reader, writer):
+        try:
+            await observing.wait()
+            await upstream_frames.put(await read_frame(reader))
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    cloud = await asyncio.start_server(upstream, "127.0.0.1", 0)
+    config = make_config(
+        proxy_mode="online", cloud_port=cloud.sockets[0].getsockname()[1],
+        cloud_backlog_path=str(tmp_path / "cloud.db"),
+    )
+    try:
+        async with running_proxy(config, on_frame=observe) as (_, port):
+            async with box_connection(port) as (reader, writer):
+                writer.write(frame)
+                await writer.drain()
+                assert await asyncio.wait_for(upstream_frames.get(), 2) == frame
+                assert await asyncio.wait_for(reader.read(), 2) == b""
+                await asyncio.wait_for(cancelled.wait(), 2)
+    finally:
         cloud.close()
         await cloud.wait_closed()
 
@@ -214,14 +280,15 @@ async def test_failed_history_commit_sends_no_local_ack(make_config, tmp_path, m
     """The BOX can retry its original measurement when storage is unavailable."""
     monkeypatch.setattr("proxy.server.resolve_a_record", lambda *_: "127.0.0.1")
     config = make_config(proxy_mode="offline", cloud_backlog_path=str(tmp_path / "cloud.db"))
-    async with running_proxy(config) as (proxy, port), box_connection(port) as (reader, writer):
-        async def unavailable(*_):
-            raise OSError("disk is unavailable")
+    async with running_proxy(config) as (proxy, port):
+        async with box_connection(port) as (reader, writer):
+            async def unavailable(*_):
+                raise OSError("disk is unavailable")
 
-        monkeypatch.setattr(proxy._cloud_backlog, "put", unavailable)
-        writer.write(measurement(1))
-        await writer.drain()
-        assert await asyncio.wait_for(reader.read(), 2) == b""
+            monkeypatch.setattr(proxy._cloud_backlog, "put", unavailable)
+            writer.write(measurement(1))
+            await writer.drain()
+            assert await asyncio.wait_for(reader.read(), 2) == b""
 
 
 @asynccontextmanager
@@ -259,25 +326,25 @@ async def test_previous_box_rows_do_not_block_direct_or_queued_current_box_histo
             proxy_mode="offline", cloud_port=cloud_port,
             cloud_backlog_path=str(tmp_path / "backlog.db"),
         )
-        async with (
-            running_proxy(config, device=OTHER_DEVICE) as (_, port),
-            box_connection(port) as (reader, writer),
-        ):
-            writer.write(previous)
-            await writer.drain()
-            assert await read_frame(reader) == ACK
+        async with running_proxy(config, device=OTHER_DEVICE) as (_, port):
+            async with box_connection(port) as (reader, writer):
+                writer.write(previous)
+                await writer.drain()
+                assert await read_frame(reader) == ACK
         config.proxy_mode = "hybrid"
-        async with running_proxy(config) as (_, port), box_connection(port) as (reader, writer):
-            writer.write(live)
-            await writer.drain()
-            assert await read_frame(reader) == ACK
-            assert await asyncio.wait_for(frames.get(), 2) == live
+        async with running_proxy(config) as (_, port):
+            async with box_connection(port) as (reader, writer):
+                writer.write(live)
+                await writer.drain()
+                assert await read_frame(reader) == ACK
+                assert await asyncio.wait_for(frames.get(), 2) == live
         config.proxy_mode = "offline"
-        async with running_proxy(config) as (_, port), box_connection(port) as (reader, writer):
-            writer.write(first + second)
-            await writer.drain()
-            assert await read_frame(reader) == ACK
-            assert await read_frame(reader) == ACK
+        async with running_proxy(config) as (_, port):
+            async with box_connection(port) as (reader, writer):
+                writer.write(first + second)
+                await writer.drain()
+                assert await read_frame(reader) == ACK
+                assert await read_frame(reader) == ACK
         config.proxy_mode = "hybrid"
         async with running_proxy(config):
             assert await asyncio.wait_for(frames.get(), 2) == first
@@ -298,14 +365,15 @@ async def test_backlog_open_failure_allows_cloud_ack_and_refuses_offline_ack(
             proxy_mode="hybrid", cloud_port=cloud_port,
             cloud_backlog_path=str(tmp_path / "missing-directory" / "backlog.db"),
         )
-        async with running_proxy(config) as (proxy, port), box_connection(port) as (reader, writer):
-            writer.write(frame)
-            await writer.drain()
-            assert await asyncio.wait_for(frames.get(), 2) == frame
-            assert await read_frame(reader) == ACK
-            assert await proxy.apply_configured_mode("offline")
-            async with box_connection(port) as (offline_reader, offline_writer):
-                offline_writer.write(frame)
-                await offline_writer.drain()
-                assert await asyncio.wait_for(offline_reader.read(), 2) == b""
-            assert frames.empty()
+        async with running_proxy(config) as (proxy, port):
+            async with box_connection(port) as (reader, writer):
+                writer.write(frame)
+                await writer.drain()
+                assert await asyncio.wait_for(frames.get(), 2) == frame
+                assert await read_frame(reader) == ACK
+                assert await proxy.apply_configured_mode("offline")
+                async with box_connection(port) as (offline_reader, offline_writer):
+                    offline_writer.write(frame)
+                    await offline_writer.drain()
+                    assert await asyncio.wait_for(offline_reader.read(), 2) == b""
+                assert frames.empty()

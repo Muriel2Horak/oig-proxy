@@ -101,18 +101,19 @@ def test_warning_burst_full_window(monkeypatch) -> None:
     ]
 
 
-def test_log_window_warning_bursts_extend_by_two_windows(monkeypatch) -> None:
+def test_log_window_warning_burst_tracks_latest_warning(monkeypatch) -> None:
     telemetry_collector = importlib.import_module("telemetry.collector")
     current_time = {"value": 1_000.0}
     monkeypatch.setattr(telemetry_collector.time, "time", lambda: current_time["value"])
 
     collector = _make_collector(box_connected=True)
 
-    _record_log(collector, created=999.0, level=logging.WARNING, message="warning one")
+    for index in range(20):
+        _record_log(collector, created=999.0, level=logging.WARNING, message=f"warning {index}")
     first_window_logs = collector.collect_metrics()["window_metrics"]["logs"]
 
     current_time["value"] = 1_100.0
-    _record_log(collector, created=1_099.0, level=logging.WARNING, message="warning two")
+    _record_log(collector, created=1_099.0, level=logging.ERROR, message="new error")
     second_window_logs = collector.collect_metrics()["window_metrics"]["logs"]
 
     current_time["value"] = 1_200.0
@@ -121,14 +122,10 @@ def test_log_window_warning_bursts_extend_by_two_windows(monkeypatch) -> None:
     current_time["value"] = 1_300.0
     fourth_window_logs = collector.collect_metrics()["window_metrics"]["logs"]
 
-    current_time["value"] = 1_390.0
-    fifth_window_logs = collector.collect_metrics()["window_metrics"]["logs"]
-
-    assert first_window_logs
-    assert second_window_logs
-    assert third_window_logs
-    assert fourth_window_logs
-    assert fifth_window_logs == []
+    assert len(first_window_logs) == 20
+    assert second_window_logs[-1]["message"] == "new error"
+    assert third_window_logs[-1]["message"] == "new error"
+    assert fourth_window_logs == []
 
 
 def test_log_window_overflow(monkeypatch) -> None:

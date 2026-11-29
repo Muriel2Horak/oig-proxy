@@ -29,9 +29,13 @@ Periodic updates can include the following installation data.
 The `window_metrics` object carries record groups including `box_sessions`,
 `cloud_sessions`, `hybrid_sessions`, `offline_events`, `tbl_events`,
 `error_context`, `logs`, `stats` and `settings_audit`. Log excerpts use a
-rolling 300-second buffer. Warnings and errors extend the log burst. An
-incoming settings audit step requests logs for the current and next
-windows. Windows without Box activity can also include logs.
+rolling 300-second buffer. Warnings, errors and incoming settings requests
+include logs in the current and next windows. Windows without Box activity
+can also include logs.
+
+`window_metrics.control_ver` carries `ready` and `reason` from the same
+check as the Home Assistant diagnostics entities. It captures the current
+state when the window is collected, without the wire profile or checksum.
 
 If the service is unreachable, the client can buffer telemetry payloads
 in `/data/telemetry_buffer.db` and send them after connectivity returns.
@@ -53,6 +57,7 @@ protocol IDs and the session ID are included where available.
 | `ack_box_observed`, `ack_reason_setting` | Protocol acknowledgement evidence. |
 | `ack_tbl_events` | A Box event has been attributed to the command. |
 | `nack`, `timeout`, `session_cleared` | Rejection, response deadline, or an incomplete session. |
+| `readback_unconfirmed` | The Box acknowledged a Cloud command. The later Box event confirming its value was absent when the observation window expired. |
 
 A protocol acknowledgement records receipt. Check a confirmed Box value
 before using the new setting in an automation. See the

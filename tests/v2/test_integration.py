@@ -217,6 +217,66 @@ async def test_hybrid_empty_cloud_disconnect_preserves_delayed_box_table(
 
 @pytest.mark.enable_socket
 @pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [b"", b"<Frame><TblName>", b"<Frame></Frame>\r"])
+async def test_silent_hybrid_fallback_closes_and_allows_next_box_to_recover(make_config, partial) -> None:
+    cloud_connections = 0
+    request = _frame("tbl_actual", TEST_BOX, Temp=25)
+    response = build_frame("<Result>ACK</Result>").encode()
+
+    async def cloud_peer(reader, writer):
+        nonlocal cloud_connections
+        cloud_connections += 1
+        try:
+            if cloud_connections > 1:
+                assert await reader.readexactly(len(request)) == request
+                writer.write(response)
+                await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with _live_proxy(make_config, cloud_peer, hybrid_box_first_frame_timeout=0.2) as (proxy, port):
+        collector = proxy.telemetry_collector = MagicMock()
+        async with _live_box(port) as (reader, writer):
+            async with asyncio.timeout(1):
+                while not proxy.mode_manager.is_offline():
+                    await asyncio.sleep(0.001)
+            writer.write(partial)
+            await writer.drain()
+            assert await asyncio.wait_for(reader.read(), 1) == b""
+            assert proxy.frames_received == 0
+            assert proxy.cloud_timeouts == 0
+            assert collector.record_box_session_end.call_args.kwargs["reason"] == "offline_first_frame_timeout"
+
+        async with _live_box(port) as (reader, writer):
+            writer.write(request)
+            await writer.drain()
+            assert await asyncio.wait_for(reader.readexactly(len(response)), 1) == response
+            assert proxy.mode_manager.runtime_mode.value == "online"
+        assert cloud_connections == 2
+
+
+@pytest.mark.enable_socket
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["hybrid", "offline"])
+async def test_offline_first_frame_limit_keeps_established_and_manual_local_connections(make_config, mode) -> None:
+    async def cloud_peer(_reader, writer):
+        writer.close()
+        await writer.wait_closed()
+
+    async with _live_proxy(make_config, cloud_peer, mode=mode, hybrid_box_first_frame_timeout=0.2) as (proxy, port):
+        async with _live_box(port) as box:
+            if mode == "hybrid":
+                async with asyncio.timeout(1):
+                    while not proxy.mode_manager.is_offline():
+                        await asyncio.sleep(0.001)
+                await _expect_local_table_ack(*box, temp=24)
+            await asyncio.sleep(0.25)
+            await _expect_local_table_ack(*box, temp=25)
+
+
+@pytest.mark.enable_socket
+@pytest.mark.asyncio
 async def test_hybrid_empty_cloud_failures_respect_threshold_and_cooldown(make_config) -> None:
     closed_probes = asyncio.Queue()
     cloud_connections = 0

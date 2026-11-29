@@ -758,8 +758,8 @@ class TwinDelivery:
             if pending.reason_setting_seen and pending.reason_setting_at is not None:
                 if now - pending.reason_setting_at >= self._cloud_observation_timeout_s:
                     self._record_audit_step(
-                        pending.setting, pending.device_id, SettingStep.TIMEOUT,
-                        result=SettingResult.INCOMPLETE, session_id=pending.session_id or "",
+                        pending.setting, pending.device_id, SettingStep.READBACK_UNCONFIRMED,
+                        session_id=pending.session_id or "",
                     )
                     self._remove_cloud_pending(pending)
             elif now - pending.tracked_at >= self._cloud_observation_timeout_s:

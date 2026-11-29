@@ -410,18 +410,23 @@ class TestStartupSequence:
         mock_instance.load.assert_called_once()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("enabled", [False, True])
     async def test_startup_wires_proxy_cloud_counters_into_status_publisher(
-        self, mock_config
+        self, mock_config, enabled
     ):
         """Status callbacks read live counters after ProxyServer starts."""
         mock_config.proxy_status_interval = 60
+        mock_config.control_mqtt_enabled = enabled
+        mock_config.telemetry_enabled = True
         app = ProxyApp(mock_config)
 
         with patch("main.DeviceIdManager") as mock_device_manager, patch(
             "main.MQTTClient"
         ) as mock_mqtt_class, patch(
             "main.ProxyStatusPublisher"
-        ) as mock_status_class, patch("main.ProxyServer") as mock_proxy_class:
+        ) as mock_status_class, patch("main.ProxyServer") as mock_proxy_class, patch(
+            "main.TelemetryCollector.init"
+        ):
             device_manager = Mock()
             device_manager.load.return_value = "BOX01"
             device_manager.device_id = "BOX01"
@@ -451,6 +456,12 @@ class TestStartupSequence:
         assert callbacks["get_cloud_disconnects"]() == 3
         assert callbacks["get_cloud_timeouts"]() == 2
         assert callbacks["get_cloud_errors"]() == 1
+        assert (mock_proxy_class.call_args.kwargs["request_readback"] is not None) is enabled
+        expected_reason = "waiting_for_box" if enabled else "control_disabled"
+        assert callbacks["get_ver_profile_status"]().reason == expected_reason
+        assert app.telemetry_collector._collect_and_clear_window_metrics([])["control_ver"] == {
+            "ready": False, "reason": expected_reason,
+        }
 
     @pytest.mark.asyncio
     async def test_startup_loads_sensor_map(self, mock_config, temp_dir, sensor_map_content):

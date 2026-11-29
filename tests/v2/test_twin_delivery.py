@@ -4,6 +4,7 @@ import os
 import sys
 import time
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -469,13 +470,16 @@ def test_cloud_tbl_events_matches_correct_pending_value() -> None:
     assert confirmed[0]["id_set"] == 1002
 
 
-def test_cloud_receipt_timeout_does_not_claim_setting_application(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("acked", [True, False])
+def test_cloud_expiry_distinguishes_ack_from_unconfirmed_readback(monkeypatch: pytest.MonkeyPatch, acked: bool) -> None:
     collector = _make_collector()
+    outcomes: list[dict[str, Any]] = []
     delivery = TwinDelivery(
         TwinQueue(),
         _MQTTStub(),
         inflight_timeout_s=1.0,
         telemetry_collector=collector,
+        on_result=outcomes.append,
     )
 
     delivery.begin_cloud_setting(
@@ -488,7 +492,8 @@ def test_cloud_receipt_timeout_does_not_claim_setting_application(monkeypatch: p
         id_set=1001,
         session_id="sess_1",
     )
-    assert delivery.mark_cloud_reason_setting("dev_1", "sess_1") is not None
+    if acked:
+        assert delivery.mark_cloud_reason_setting("dev_1", "sess_1") is not None
 
     original_monotonic = time.monotonic
     monkeypatch.setattr("twin.delivery.time.monotonic", lambda: original_monotonic() + 2.0)
@@ -498,9 +503,12 @@ def test_cloud_receipt_timeout_does_not_claim_setting_application(monkeypatch: p
     reason_steps = [
         record for record in collector.settings_audit if record["step"] == SettingStep.ACK_REASON_SETTING.value
     ]
-    assert [record["result"] for record in reason_steps] == [SettingResult.PENDING.value]
-    assert collector.settings_audit[-1]["step"] == SettingStep.TIMEOUT.value
-    assert collector.settings_audit[-1]["result"] == SettingResult.INCOMPLETE.value
+    assert [record["result"] for record in reason_steps] == ([SettingResult.PENDING.value] if acked else [])
+    expected_step = SettingStep.READBACK_UNCONFIRMED if acked else SettingStep.TIMEOUT
+    assert collector.settings_audit[-1]["step"] == expected_step.value
+    assert collector.settings_audit[-1]["result"] == (SettingResult.INCOMPLETE.value if acked else SettingResult.FAILED.value)
+    assert collector.settings_audit[-1]["audit_id"] == collector.settings_audit[0]["audit_id"]
+    assert [result["result"] for result in outcomes] == (["ack"] if acked else ["timeout"])
 
 
 @pytest.mark.asyncio
