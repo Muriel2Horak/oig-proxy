@@ -16,7 +16,7 @@ import sqlite3
 import sys
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from math import floor
 from typing import Any
@@ -38,10 +38,10 @@ try:
     )
     from ..twin.ack_parser import parse_tbl_events_ack
     from ..twin.delivery import TwinDelivery
-    from .cloud_backlog import CloudBacklog
+    from .cloud_backlog import BacklogEntry, CloudBacklog
     from .dns_resolve import DEFAULT_DNS_SERVER, resolve_a_record
     from .history_replay import (
-        HISTORY_TABLES, HISTORY_TAGS, REPLY_TIMEOUT_S, acknowledges_history, history_device, upload_history,
+        HISTORY_TABLES, HISTORY_TAGS, history_device, history_reply_issue, upload_history,
     )
     from .mode import ModeManager
     from .local_ack import build_local_ack
@@ -66,10 +66,10 @@ except ImportError:
     )
     from twin.ack_parser import parse_tbl_events_ack  # type: ignore[no-redef]
     from twin.delivery import TwinDelivery  # type: ignore[no-redef]
-    from proxy.cloud_backlog import CloudBacklog  # type: ignore[no-redef]
+    from proxy.cloud_backlog import BacklogEntry, CloudBacklog  # type: ignore[no-redef]
     from proxy.dns_resolve import DEFAULT_DNS_SERVER, resolve_a_record  # type: ignore[no-redef]
     from proxy.history_replay import (  # type: ignore[no-redef]
-        HISTORY_TABLES, HISTORY_TAGS, REPLY_TIMEOUT_S, acknowledges_history, history_device, upload_history,
+        HISTORY_TABLES, HISTORY_TAGS, history_device, history_reply_issue, upload_history,
     )
     from proxy.mode import ModeManager  # type: ignore[no-redef]
     from proxy.local_ack import build_local_ack  # type: ignore[no-redef]
@@ -87,6 +87,7 @@ logger = logging.getLogger(__name__)
 
 TRACE_LEVEL = 5
 CLOUD_REPLAY_INTERVAL_S = 10.0
+CLOUD_REPLAY_ATTEMPT_LIMIT = 2
 TRANSPORT_RESULT_VALUES = frozenset({"ACK", "END"})
 SETTING_POLL_TAGS = tuple(f"<Result>{result}</Result>".encode("ascii") for result in BOX_POLL_RESULTS)
 # NOTE: kept in sync with sensor/processor.py:TRANSPORT_METADATA_KEYS. Not extracted
@@ -181,32 +182,15 @@ class _SessionTraffic:
     cloud_started: bool = False
     cloud_verified: bool = False
     probe: _CloudProbe | None = None
-    archive_reply_barrier: asyncio.Event = field(default_factory=asyncio.Event)
-    cloud_requests: int = 0
 
     @property
     def started(self) -> bool:
         return self.box_started or self.cloud_started
 
-    def note_requests(self, count: int) -> None:
-        if count:
-            self.cloud_requests += count
-            self.archive_reply_barrier.clear()
-
-    def note_reply(self) -> None:
-        self.cloud_requests = max(0, self.cloud_requests - 1)
-
-    def note_cloud_progress(self, *, partial: bool) -> None:
-        if self.cloud_requests or partial:
-            self.archive_reply_barrier.clear()
-        else:
-            self.archive_reply_barrier.set()
-
 
 @dataclass(frozen=True)
 class _BoxCloudFlow:
     cloud_writer: asyncio.StreamWriter
-    box_writer: asyncio.StreamWriter | None
     session_id: str | None
     peer: str | None
     capture_id: int
@@ -255,11 +239,6 @@ def _may_acknowledge_setting(frame: bytes) -> bool:
 
 def _may_offer_setting_slot(frame: bytes) -> bool:
     return any(tag in frame for tag in SETTING_POLL_TAGS)
-
-
-def _expects_cloud_reply(frame: bytes) -> bool:
-    return (b"<TblName>" in frame or _may_offer_setting_slot(frame)
-            or b"<Reason>Setting</Reason>" in frame and _may_acknowledge_setting(frame))
 
 
 def _buffered_box_bytes(reader: asyncio.StreamReader) -> int:
@@ -481,32 +460,25 @@ class ProxyServer:
             if expected is not None and not backlog.pending_for(expected):
                 self._archive_ready.clear()
                 continue
-            # During hybrid fallback, the archived measurement can itself prove
-            # recovery even if all BOX history is still being routed to the queue.
+            # During hybrid fallback, an acknowledged archive upload can also prove recovery.
             if expected is None or not self.mode_manager.should_try_cloud():
                 next_attempt = loop.time() + CLOUD_REPLAY_INTERVAL_S
                 continue
             try:
                 await self._replay_oldest_history(backlog, expected)
-            except (sqlite3.Error, OSError, asyncio.TimeoutError, asyncio.IncompleteReadError,
-                    asyncio.LimitOverrunError) as exc:
-                logger.info("Cloud history remains queued: %s", type(exc).__name__)
+            except (sqlite3.Error, OSError) as exc:
+                logger.warning("Cloud history storage error: %s", type(exc).__name__)
             finally:
                 next_attempt = loop.time() + CLOUD_REPLAY_INTERVAL_S
 
     async def _replay_oldest_history(self, backlog: CloudBacklog, expected: str) -> None:
-        row = await backlog.oldest(expected)
-        if row is None:
+        reservation = await self._reserve_history_attempt(backlog, expected)
+        if reservation is None:
             return
-        provider = self._device_id_provider
-        if provider is None or row.device_id != provider():
-            logger.warning("Cloud history item %s deferred: box identity not available", row.sequence)
-            return
-        reply = await upload_history(
-            self._cloud_ip, self.config.cloud_port, row.frame, self.config.cloud_connect_timeout,
-        )
-        if not acknowledges_history(reply):
-            logger.warning("Cloud history item %s retained: no measurement ACK", row.sequence)
+        row, attempt = reservation
+        failure = await self._upload_history_failure(row.frame)
+        if failure is not None:
+            await self._record_history_failure(backlog, row, attempt, failure)
             return
         if await backlog.acknowledge(row.device_id, row.sequence):
             table = infer_table_name(row.frame.decode("utf-8", errors="replace"))
@@ -517,6 +489,45 @@ class ProxyServer:
         self.mode_manager.record_success()
         if was_offline:
             self._close_idle_offline_connections()
+
+    async def _reserve_history_attempt(
+        self, backlog: CloudBacklog, expected: str,
+    ) -> tuple[BacklogEntry, int] | None:
+        row = await backlog.oldest(expected)
+        if row is None:
+            return None
+        provider = self._device_id_provider
+        if provider is None or row.device_id != provider():
+            logger.warning("Cloud history item %s deferred: box identity not available", row.sequence)
+            return None
+        if row.attempts >= CLOUD_REPLAY_ATTEMPT_LIMIT:
+            await self._record_history_failure(backlog, row, row.attempts, "attempt_limit_reached")
+            return None
+        attempt = await backlog.reserve_attempt(row.device_id, row.sequence, CLOUD_REPLAY_ATTEMPT_LIMIT)
+        if attempt is None or row.device_id != provider():
+            return None
+        return row, attempt
+
+    async def _upload_history_failure(self, frame: bytes) -> str | None:
+        try:
+            reply = await upload_history(
+                self._cloud_ip, self.config.cloud_port, frame, self.config.cloud_connect_timeout,
+            )
+        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as exc:
+            return type(exc).__name__
+        return history_reply_issue(reply)
+
+    @staticmethod
+    async def _record_history_failure(
+        backlog: CloudBacklog, row: BacklogEntry, attempt: int, reason: str,
+    ) -> None:
+        if attempt < CLOUD_REPLAY_ATTEMPT_LIMIT:
+            logger.info("Cloud history item %s retained after attempt %s/%s: reason=%s",
+                        row.sequence, attempt, CLOUD_REPLAY_ATTEMPT_LIMIT, reason)
+        elif await backlog.discard(row.device_id, row.sequence):
+            table = infer_table_name(row.frame.decode("utf-8", errors="replace"))
+            logger.warning("Cloud history item %s (%s) discarded after %s attempts: reason=%s",
+                           row.sequence, table, attempt, reason)
 
     def _close_idle_offline_connections(self) -> None:
         for writer in self._offline_writers:
@@ -920,7 +931,7 @@ class ProxyServer:
         pipe_id = id(asyncio.current_task())
         if conn_id is None:
             conn_id = pipe_id
-        flow = _BoxCloudFlow(cloud_writer, box_writer, session_id, peer_str, pipe_id, conn_id, traffic)
+        flow = _BoxCloudFlow(cloud_writer, session_id, peer_str, pipe_id, conn_id, traffic)
         tail = b""
         prewire_end = 0
         oversized = False
@@ -962,8 +973,7 @@ class ProxyServer:
             readback_fields: list[_BoxFrameObservation] = []
             for frame, (start, end), poll_candidate in zip(frames, spans, poll_candidates):
                 is_poll = box_writer is not None and poll_candidate
-                backlog = self._cloud_backlog
-                is_archive = backlog is not None and box_writer is not None and any(
+                is_archive = self._cloud_backlog is not None and box_writer is not None and any(
                     tag in frame for tag in HISTORY_TAGS
                 )
                 if (is_archive or is_poll and not ambiguous) and send_from < start:
@@ -974,16 +984,14 @@ class ProxyServer:
                     send_from = start
                     forwarded_frames.clear()
                     readback_fields.clear()
-                if is_archive and backlog is not None and box_writer is not None:
-                    failure, parked = await self._forward_history_frame(
-                        backlog, frame, flow,
+                if is_archive:
+                    failure = await self._forward_history_frame(
+                        frame, flow,
                         allow_local_receipt=start >= prewire_end, received_at=received_at,
                     )
                     if failure is not None:
                         return failure
                     send_from = end
-                    if parked and end == len(data):
-                        dropped_delimiter = _pending_replacement_delimiter(frame)
                     continue
                 observed = await self._observe_box_stream_frame(
                     frame, flow, allow_local_receipt=start >= prewire_end, received_at=received_at,
@@ -1043,45 +1051,22 @@ class ProxyServer:
             return b"", True
 
     async def _forward_history_frame(
-        self, backlog: CloudBacklog, frame: bytes, flow: _BoxCloudFlow,
+        self, frame: bytes, flow: _BoxCloudFlow,
         *, allow_local_receipt: bool, received_at: float,
-    ) -> tuple[str | None, bool]:
-        async with self._archive_order:
-            bound = self._device_id_provider() if self._device_id_provider is not None else None
-            park = backlog.available and (backlog.pending_for(bound) or self.mode_manager.is_offline())
-            if park:
-                if not await self._store_history(backlog, frame):
-                    return "box_archive_error", park
-            elif not self._write_box_bytes(
-                frame, [frame], flow.cloud_writer, flow.session_id, flow.conn_id, flow.traffic,
-            ):
-                return "cloud_write_error", park
+    ) -> str | None:
+        """Forward current history on its Cloud connection before local observation."""
+        if not self._write_box_bytes(
+            frame, [frame], flow.cloud_writer, flow.session_id, flow.conn_id, flow.traffic,
+        ):
+            return "cloud_write_error"
         observed = await self._observe_box_stream_frame(
             frame, flow, allow_local_receipt=allow_local_receipt, received_at=received_at,
-            direction="box_to_proxy" if park else "box_to_cloud",
         )
-        if park:
-            try:
-                await self._ack_parked_history(frame, flow)
-            except (OSError, asyncio.TimeoutError):
-                return "box_write_error", park
-        elif not await self._drain_box_bytes(
+        if not await self._drain_box_bytes(
             flow.cloud_writer, flow.session_id, [frame], [observed] if observed is not None else [],
         ):
-            return "cloud_write_error", park
-        return None, park
-
-    async def _ack_parked_history(self, frame: bytes, flow: _BoxCloudFlow) -> None:
-        box_writer = flow.box_writer
-        if box_writer is None:
-            raise OSError("Cannot acknowledge queued history without a BOX connection")
-        traffic = flow.traffic
-        # Keep local history replies behind preceding Cloud replies on this socket.
-        if traffic is not None:
-            until = time.monotonic() + REPLY_TIMEOUT_S
-            while traffic.cloud_requests or flow.session_id in self._cloud_partial_sessions:
-                await asyncio.wait_for(traffic.archive_reply_barrier.wait(), max(0, until - time.monotonic()))
-        await self._ack_box_history(frame, box_writer, flow.capture_id, flow.peer)
+            return "cloud_write_error"
+        return None
 
     async def _forward_box_bytes(
         self, data: bytes, frames: list[bytes], observed: list[_BoxFrameObservation],
@@ -1100,8 +1085,6 @@ class ProxyServer:
         delivery = self.twin_delivery
         try:
             self._record_cloud_requests(frames, conn_id)
-            if traffic is not None and self._cloud_backlog is not None:
-                traffic.note_requests(sum(_expects_cloud_reply(frame) for frame in frames))
             cloud_writer.write(data)
             if frames and traffic is not None and traffic.probe is not None:
                 # A reply may already arrive while the upstream drain yields.
@@ -1141,9 +1124,9 @@ class ProxyServer:
 
     async def _observe_box_stream_frame(
         self, frame: bytes, flow: _BoxCloudFlow,
-        *, allow_local_receipt: bool, received_at: float, direction: str = "box_to_cloud",
+        *, allow_local_receipt: bool, received_at: float,
     ) -> _BoxFrameObservation | None:
-        self._capture_frame(frame, direction, conn_id=flow.capture_id, peer=flow.peer)
+        self._capture_frame(frame, "box_to_cloud", conn_id=flow.capture_id, peer=flow.peer)
         observed = await self._process_frame(frame)
         await self._handle_twin_frames(
             frame, flow.session_id, allow_local_receipt=allow_local_receipt, received_at=received_at,
@@ -1153,15 +1136,6 @@ class ProxyServer:
         if self.telemetry_collector is not None:
             self.telemetry_collector.record_frame_direction("box_to_proxy")
         return observed
-
-    async def _ack_box_history(
-        self, frame: bytes, box_writer: asyncio.StreamWriter, conn_id: int, peer: str | None,
-    ) -> None:
-        table = infer_table_name(frame.decode("utf-8", errors="replace")) or ""
-        ack = build_local_ack(table)
-        box_writer.write(ack)
-        self._capture_frame(ack, "proxy_to_box", conn_id=conn_id, peer=peer)
-        await box_writer.drain()
 
     def _record_cloud_requests(self, frames: list[bytes], conn_id: int) -> None:
         collector = self.telemetry_collector
@@ -1218,8 +1192,6 @@ class ProxyServer:
                 )
                 if not buf:
                     self._cloud_partial_sessions.discard(session_id)
-                if traffic is not None and self._cloud_backlog is not None:
-                    traffic.note_cloud_progress(partial=bool(buf))
                 await box_writer.drain()
             except OSError:
                 return "box_write_error"
@@ -1242,12 +1214,6 @@ class ProxyServer:
         self.mode_manager.record_success()
         self._close_idle_offline_connections()
 
-    @staticmethod
-    def _record_cloud_reply(traffic: _SessionTraffic | None, frame: bytes) -> None:
-        # The barrier also orders legacy replies the strict native parser cannot observe.
-        if traffic is not None and frame.startswith(FRAME_START):
-            traffic.note_reply()
-
     def _observe_cloud_buffer(
         self, buf: bytearray,
         peer: str | None, session_id: str | None, conn_id: int,
@@ -1262,7 +1228,6 @@ class ProxyServer:
             frame = extract_frame_from_buffer(buf)
             if frame is None:
                 return verified
-            self._record_cloud_reply(traffic, frame)
             if verify_response and not verified:
                 verified = native_frame_fields(frame, allow_repeated_identity=False) is not None
             self._observe_cloud_frame(frame, peer, session_id, conn_id)

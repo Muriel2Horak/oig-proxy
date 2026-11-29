@@ -50,15 +50,16 @@ lokální zápisy nechá doběhnout. Když pokus selže, prodleva začne znovu.
 Proxy při místní obsluze uloží archivní tabulky do trvalé fronty před
 odesláním potvrzení boxu. Ukládá původní rámec včetně času měření a fronta
 přežije restart doplňku. Při obnovení spojení posílá nejstarší položku
-jako první, s odstupem alespoň 10 sekund. Nově přijímané archivní tabulky
-se zařadí za dřívější položky, dokud se fronta nevyprázdní.
+jako první, s odstupem alespoň 10 sekund. Na aktivním cloudovém spojení
+předává nové rámce boxu přímo do cloudu i během doposílání historie.
 
 Položku proxy odstraní po platném potvrzení od OIG Cloudu. Při přerušení
-spojení nebo chybě potvrzení zůstane ve frontě a další pokus pošle stejný
-rámec. Fronta obsahuje archivní data sítě, zátěže, FVE, baterie, boxu a
-střídače. Živá data `tbl_actual`, události a konfigurační příkazy procházejí
-běžnou cestou. Při ručním režimu `offline` se fronta pouze plní a doposílání
-začne po návratu do `hybrid` nebo `online`.
+spojení nebo chybě potvrzení zkusí původní rámec ještě jednou. Po druhém
+neúspěšném pokusu položku vyřadí, zapíše důvod do protokolu a pokračuje
+další položkou. Počet pokusů se ukládá před odesláním a přežije restart.
+Fronta obsahuje archivní data sítě, zátěže, FVE, baterie, boxu a střídače.
+Při ručním režimu `offline` se fronta pouze plní a doposílání začne po
+návratu do `hybrid` nebo `online`.
 
 Fronta je v `/data/cloud_history.db` a uchovává původní rámce včetně ID
 boxu. Funguje i s vypnutým záznamem rámců a telemetrií. Při delším výpadku

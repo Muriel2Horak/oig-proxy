@@ -2,6 +2,16 @@
 
 <!-- markdownlint-disable MD024 -->
 
+## [2.2.0-rc.12] - Unreleased
+
+Po obnovení spojení s OIG Cloudem proxy předává nová měření hned, i když
+ještě doposílá historii. Archivní položku po dvou neúspěšných pokusech
+vyřadí a pokračuje další, takže jediná odmítnutá tabulka nezastaví frontu.
+Vyřazená měření mohou v cloudovém grafu chybět.
+Lokální ovládání zůstává experimentální.
+
+[Poznámky k verzi pro uživatele Home Assistantu](addon/oig-proxy/CHANGELOG.md)
+
 ## [2.2.0-rc.11] - Unreleased
 
 Hybridní režim lépe obnovuje spojení s OIG Cloudem a po výpadku postupně

@@ -6,7 +6,7 @@ import sqlite3
 
 import pytest
 
-from proxy.cloud_backlog import CloudBacklog
+from proxy.cloud_backlog import BacklogEntry, CloudBacklog
 
 
 @pytest.mark.asyncio
@@ -172,4 +172,198 @@ async def test_failed_insert_or_delete_does_not_report_success(tmp_path):
             await store.acknowledge("box-a", entry.sequence)
         assert store.pending
         assert await store.oldest("box-a") == entry
+    await store.close()
+
+
+def test_backlog_entry_defaults_to_no_reserved_attempts():
+    """Keep construction by old three-field callers compatible."""
+    assert BacklogEntry(7, "box-a", b"original").attempts == 0
+
+
+@pytest.mark.asyncio
+async def test_legacy_database_migrates_attempts_without_changing_original_rows(tmp_path):
+    """Append bookkeeping while preserving exact old-version SELECT results."""
+    path = str(tmp_path / "backlog.db")
+    with closing(sqlite3.connect(path)) as legacy:
+        legacy.execute("""
+            CREATE TABLE cloud_backlog (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id TEXT NOT NULL,
+                frame BLOB NOT NULL,
+                frame_key BLOB NOT NULL,
+                UNIQUE (device_id, frame_key)
+            )
+        """)
+        legacy.execute(
+            "INSERT INTO cloud_backlog (sequence, device_id, frame, frame_key) VALUES (?, ?, ?, ?)",
+            (7, "box-a", b"original\r\n", b"original"),
+        )
+        legacy.commit()
+
+    store = CloudBacklog(path)
+    await store.open()
+    entry = await store.oldest("box-a")
+    assert entry is not None and entry.attempts == 0
+    assert (entry.sequence, entry.device_id, entry.frame) == (7, "box-a", b"original\r\n")
+    assert await store.reserve_attempt("box-a", entry.sequence, 2) == 1
+    await store.close()
+
+    with closing(sqlite3.connect(path)) as legacy:
+        assert legacy.execute("SELECT sequence, device_id, frame FROM cloud_backlog").fetchall() == [
+            (7, "box-a", b"original\r\n"),
+        ]
+        legacy.execute(
+            "INSERT INTO cloud_backlog (device_id, frame, frame_key) VALUES (?, ?, ?)",
+            ("box-b", b"old-writer", b"old-writer"),
+        )
+        legacy.commit()
+
+    await store.open()
+    restored = await store.oldest("box-a")
+    added = await store.oldest("box-b")
+    assert restored is not None and restored.attempts == 1
+    assert added is not None and added.attempts == 0
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_reserved_attempt_persists_before_return_and_duplicate_put_does_not_reset_it(tmp_path):
+    """An uncertain first attempt remains spent across deduplication and restart."""
+    path = str(tmp_path / "backlog.db")
+    store = CloudBacklog(path)
+    await store.open()
+    await store.put("box-a", b"wire data\r\n")
+    entry = await store.oldest("box-a")
+    assert entry is not None
+    assert await store.reserve_attempt("box-a", entry.sequence, 2) == 1
+    with closing(sqlite3.connect(path)) as observer:
+        assert observer.execute(
+            "SELECT attempts FROM cloud_backlog WHERE sequence = ?", (entry.sequence,),
+        ).fetchone() == (1,)
+    await store.put("box-a", b"wire data\n")
+    await store.close()
+
+    reopened = CloudBacklog(path)
+    await reopened.open()
+    restored = await reopened.oldest("box-a")
+    assert restored is not None
+    assert (restored.sequence, restored.frame, restored.attempts) == (entry.sequence, entry.frame, 1)
+    assert await reopened.reserve_attempt("box-a", entry.sequence, 2) == 2
+    await reopened.close()
+
+    await reopened.open()
+    assert await reopened.reserve_attempt("box-a", entry.sequence, 2) is None
+    last = await reopened.oldest("box-a")
+    assert last is not None and last.attempts == 2
+    assert reopened.pending_for("box-a")
+    await reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_reservation_is_atomic_across_store_instances_and_scoped_to_fifo_head(tmp_path):
+    """Concurrent callers cannot spend a third attempt or reserve another device's row."""
+    path = str(tmp_path / "backlog.db")
+    store = CloudBacklog(path)
+    other = CloudBacklog(path)
+    await store.open()
+    await store.put("box-a", b"first")
+    await store.put("box-b", b"independent")
+    await store.put("box-a", b"second")
+    await other.open()
+    first = await store.oldest("box-a")
+    foreign = await store.oldest("box-b")
+    assert first is not None and foreign is not None
+    assert await store.reserve_attempt("box-b", first.sequence, 2) is None
+    assert await store.reserve_attempt("box-a", first.sequence + 2, 2) is None
+    assert await store.reserve_attempt("box-a", first.sequence, 0) is None
+    reserved = await asyncio.gather(
+        store.reserve_attempt("box-a", first.sequence, 2),
+        other.reserve_attempt("box-a", first.sequence, 2),
+        store.reserve_attempt("box-a", first.sequence, 2),
+        other.reserve_attempt("box-a", first.sequence, 2),
+    )
+    assert sorted(value for value in reserved if value is not None) == [1, 2]
+    assert reserved.count(None) == 2
+    independent = await store.oldest("box-b")
+    assert independent is not None and independent.attempts == 0
+    await other.close()
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_discard_requires_exact_device_fifo_head_and_releases_next_row(tmp_path):
+    """Retire an exhausted head without dropping siblings or another device."""
+    store = CloudBacklog(str(tmp_path / "backlog.db"))
+    await store.open()
+    await store.put("box-a", b"first")
+    await store.put("box-b", b"foreign")
+    await store.put("box-a", b"second")
+    first = await store.oldest("box-a")
+    foreign = await store.oldest("box-b")
+    assert first is not None and foreign is not None
+    assert not await store.discard("box-a", first.sequence + 2)
+    assert not await store.discard("box-b", first.sequence)
+    assert await store.reserve_attempt("box-a", first.sequence, 2) == 1
+    assert await store.reserve_attempt("box-a", first.sequence, 2) == 2
+    assert await store.discard("box-a", first.sequence)
+    assert not await store.discard("box-a", first.sequence)
+    second = await store.oldest("box-a")
+    assert second is not None and second.frame == b"second" and second.attempts == 0
+    assert await store.oldest("box-b") == foreign
+    assert store.pending_for("box-a")
+    assert await store.reserve_attempt("box-a", second.sequence, 2) == 1
+    assert await store.acknowledge("box-a", second.sequence)
+    assert not store.pending_for("box-a") and store.pending_for("box-b")
+    assert await store.discard("box-b", foreign.sequence)
+    assert not store.pending
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_attempt_update_rolls_back_without_consuming_reservation(tmp_path):
+    """A failed bookkeeping transaction cannot authorize a network attempt."""
+    path = str(tmp_path / "backlog.db")
+    store = CloudBacklog(path)
+    await store.open()
+    await store.put("box-a", b"wire data")
+    entry = await store.oldest("box-a")
+    assert entry is not None
+    with closing(sqlite3.connect(path)) as injector:
+        injector.execute("""
+            CREATE TRIGGER reject_attempt BEFORE UPDATE OF attempts ON cloud_backlog
+            BEGIN SELECT RAISE(ABORT, 'injected attempt failure'); END
+        """)
+        with pytest.raises(sqlite3.IntegrityError, match="injected attempt failure"):
+            await store.reserve_attempt("box-a", entry.sequence, 2)
+        unchanged = await store.oldest("box-a")
+        assert unchanged is not None and unchanged.attempts == 0
+        assert store.pending_for("box-a")
+        injector.execute("DROP TRIGGER reject_attempt")
+    assert await store.reserve_attempt("box-a", entry.sequence, 2) == 1
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_reservation_finishes_and_remains_spent_after_reopen(tmp_path):
+    """Caller cancellation cannot release the write lock or erase an eventual commit."""
+    path = str(tmp_path / "backlog.db")
+    store = CloudBacklog(path)
+    await store.open()
+    await store.put("box-a", b"wire data")
+    entry = await store.oldest("box-a")
+    assert entry is not None
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        reserve = asyncio.create_task(store.reserve_attempt("box-a", entry.sequence, 2))
+        await asyncio.sleep(0)
+        reserve.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reserve
+        writer.rollback()
+    await store.close()
+    await store.open()
+    restored = await store.oldest("box-a")
+    assert restored is not None and restored.attempts == 1
+    assert await store.reserve_attempt("box-a", entry.sequence, 2) == 2
+    assert await store.reserve_attempt("box-a", entry.sequence, 2) is None
     await store.close()

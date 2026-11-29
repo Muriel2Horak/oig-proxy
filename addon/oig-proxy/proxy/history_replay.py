@@ -53,11 +53,16 @@ async def upload_history(host: str, port: int, frame: bytes, connect_timeout: fl
             pass
 
 
-def acknowledges_history(reply: bytes) -> bool:
-    """Accept only the known bare measurement ACK or its GetActual variant."""
+def history_reply_issue(reply: bytes) -> str | None:
+    """Classify replay failures without logging payloads or accepting generic replies."""
     fields = native_frame_fields(reply, allow_repeated_identity=False)
-    return (
-        fields is not None and fields.get("Result") == "ACK"
-        and fields.get("ToDo", "GetActual") == "GetActual"
-        and fields.keys() <= {"Result", "ToDo", "CRC"}
-    )
+    if fields is None:
+        return "invalid_frame"
+    result = fields.get("Result")
+    if result == "NACK":
+        return "nack"
+    if result != "ACK":
+        return "unexpected_result"
+    if fields.get("ToDo", "GetActual") != "GetActual" or not fields.keys() <= {"Result", "ToDo", "CRC"}:
+        return "unsupported_ack"
+    return None
