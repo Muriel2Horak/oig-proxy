@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -15,12 +17,13 @@ DEVICE = "1234567890"
 OTHER_DEVICE = "1234567891"
 ACK = build_frame("<Result>ACK</Result>").encode()
 NACK = build_frame("<Result>NACK</Result><ToDo>OneMore</ToDo>").encode()
+MEASUREMENT_TIME = datetime.now(ZoneInfo("Europe/Prague")).replace(microsecond=0) - timedelta(minutes=5)
 
 
-def measurement(sequence: int, device: str = DEVICE) -> bytes:
+def measurement(sequence: int, device: str = DEVICE, *, measured_at: datetime = MEASUREMENT_TIME) -> bytes:
     return build_frame(
         f"<TblName>tbl_ac_in</TblName><ID_Set>{sequence}</ID_Set>"
-        f"<DT>2026-11-22 12:{sequence * 5:02}:00</DT><Reason>Table</Reason>"
+        f"<DT>{measured_at.replace(tzinfo=None):%Y-%m-%d %H:%M:%S}</DT><Reason>Table</Reason>"
         f"<ID_Device>{device}</ID_Device><WR>317</WR>"
     ).encode()
 
@@ -176,14 +179,14 @@ async def test_local_history_is_durable_before_slow_observation(make_config, tmp
     """Commit local history before observation, while a later Cloud stream passes new data."""
     monkeypatch.setattr("proxy.server.resolve_a_record", lambda *_: "127.0.0.1")
     monkeypatch.setattr("proxy.server.CLOUD_REPLAY_INTERVAL_S", 0.10)
-    first, second = measurement(1), measurement(2)
+    first, second = measurement(1), measurement(2, measured_at=MEASUREMENT_TIME + timedelta(seconds=1))
     observing = asyncio.Event()
     finish = asyncio.Event()
     prior_ack = asyncio.Event()
     observed_cloud = asyncio.Queue()
 
     async def observe(frame):
-        if frame["_dt"] == "2026-11-22 12:05:00":
+        if frame["_dt"] == f"{MEASUREMENT_TIME:%Y-%m-%d %H:%M:%S}":
             observing.set()
             await finish.wait()
 

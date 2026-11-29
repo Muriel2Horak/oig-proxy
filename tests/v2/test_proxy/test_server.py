@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 # sys.path nastaven v conftest.py
-from proxy.server import ProxyServer
+from proxy.server import ProxyServer, _SessionTraffic
 from config import Config
 from parameter_refresh import ParameterReadbackRefresh
 from protocol.frame import MAX_FRAME_BYTES, build_frame
@@ -825,6 +825,88 @@ async def test_readback_survives_failed_send_and_existing_sa_covers_batch(dummy_
         assert b"<TblItem>SA</TblItem>" in sent
         assert not proxy._readback.is_due()
         assert request.call_count == (0 if existing_sa else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("table, offline_transition", [
+    ("tbl_actual", None), ("tbl_ac_in", None), ("tbl_actual", "hybrid"), ("tbl_actual", "configured"),
+    ("tbl_actual", "cloud_setting_during_claim"),
+])
+async def test_abandoned_history_requests_one_sa_after_the_live_cloud_ack(
+    tmp_path, dummy_writer_factory, table, offline_transition,
+):
+    proxy, delivery, queue, clock = _qualified_transport(make_config(
+        cloud_backlog_path=str(tmp_path / "history.db"), proxy_mode="hybrid", hybrid_fail_threshold=1,
+    ))
+    backlog = proxy._cloud_backlog
+    await backlog.open()
+    writer = dummy_writer_factory()
+    cloud = dummy_writer_factory()
+    session = "box-flow"
+    traffic, other = _SessionTraffic(), _SessionTraffic()
+    handler = TwinControlHandler(MagicMock(), queue, TEST_BOX, require_profile=True)
+    proxy._request_readback = request = MagicMock(side_effect=lambda: handler.admit_message(
+        f"oig_local/{TEST_BOX}/set/tbl_box_prms/SA", b"1", only_if_empty=True,
+    ))
+    clock.now = time.time()
+    actual = native(
+        f"<TblName>{table}</TblName><Reason>Table</Reason><ID_Device>{TEST_BOX}</ID_Device>"
+        f"<ID_Set>1234500</ID_Set><DT>{clock.stamp()}</DT><Temp>25</Temp>", MODEL,
+    )
+    reply = build_frame("<Result>ACK</Result>").encode()
+    try:
+        for number in range(3):
+            await backlog.put(TEST_BOX, f"sample{number}".encode())
+        for _ in range(3):
+            row = await backlog.oldest(TEST_BOX)
+            await backlog.reserve_attempt(TEST_BOX, row.sequence, 2)
+            await backlog.discard_nack(TEST_BOX, row.sequence, 3)
+        assert backlog.recovery_refresh_token(TEST_BOX) is not None
+
+        assert proxy._write_box_bytes(actual, [actual], cloud, session, 1, traffic)
+        proxy._observe_cloud_buffer(bytearray(reply), None, "other-flow", 2, traffic=other)
+        await _send_poll(proxy, writer)
+        request.assert_not_called()
+
+        proxy._observe_cloud_buffer(bytearray(reply), None, session, 1, traffic=traffic)
+        if offline_transition == "hybrid":
+            proxy.mode_manager.record_failure("test disconnect")
+            proxy.mode_manager.record_success()
+        if offline_transition == "configured":
+            await proxy.mode_manager.apply_configured_mode("offline")
+            await proxy.mode_manager.apply_configured_mode("hybrid")
+        if offline_transition in {"hybrid", "configured"}:
+            await _send_poll(proxy, writer)
+            request.assert_not_called()
+            assert proxy._write_box_bytes(actual, [actual], cloud, session, 1, traffic)
+            proxy._observe_cloud_buffer(bytearray(reply), None, session, 1, traffic=traffic)
+        if offline_transition == "cloud_setting_during_claim":
+            claim_token = backlog.claim_recovery_refresh
+
+            async def start_cloud_setting(device_id, token):
+                claimed = await claim_token(device_id, token)
+                delivery.set_cloud_inflight(session)
+                return claimed
+
+            with patch.object(backlog, "claim_recovery_refresh", side_effect=start_cloud_setting):
+                forwarded = await _send_poll(proxy, writer)
+            forwarded.write.assert_called_once_with(POLL)
+            assert not writer.written
+            assert backlog.recovery_refresh_token(TEST_BOX) is not None
+            delivery.clear_cloud_inflight(session)
+        forwarded = await _send_poll(proxy, writer)
+        forwarded.write.assert_not_called()
+        frame, = writer.written
+        fields = native_frame_fields(frame)
+        assert fields is not None and (fields.get("TblItem"), fields.get("NewValue")) == ("SA", "1")
+        assert backlog.recovery_refresh_token(TEST_BOX) is None
+        delivery.clear_session(session)
+        await backlog.close()
+        await backlog.open()
+        await _send_poll(proxy, dummy_writer_factory(), session_id="next-flow")
+        assert request.call_count == (2 if offline_transition == "cloud_setting_during_claim" else 1)
+    finally:
+        await backlog.close()
 
 
 @pytest.mark.asyncio

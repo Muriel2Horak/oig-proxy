@@ -61,6 +61,7 @@ class ModeManager:
             getattr(config, "hybrid_retry_interval", 60.0)
         )
         self.last_offline_time: float = 0.0
+        self.cloud_epoch = 0
         self.in_offline: bool = False
         self.on_hybrid_transition: Callable[[str, float, str | None], None] | None = None
 
@@ -129,6 +130,7 @@ class ModeManager:
                 self.in_offline = True
                 self.last_offline_time = time.time()
                 self.runtime_mode = ConnectionMode.OFFLINE
+                self.cloud_epoch += 1
                 if self.on_hybrid_transition is not None:
                     self.on_hybrid_transition("offline", self.last_offline_time, reason)
 
@@ -158,8 +160,10 @@ class ModeManager:
             return False
 
         async with self._mode_lock:
+            was_offline = self.is_offline()
             self.configured_mode = mode
             if mode == "offline":
+                self.cloud_epoch += int(not was_offline)
                 self.in_offline = True
                 self.runtime_mode = ConnectionMode.OFFLINE
             else:

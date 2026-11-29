@@ -25,6 +25,14 @@ class BacklogEntry:
     attempts: int = 0
 
 
+@dataclass(frozen=True)
+class NackOutcome:
+    """Result of retiring one rejected head and possibly its frozen suffix."""
+
+    removed: bool
+    abandoned_remaining: int | None = None
+
+
 class CloudBacklog:
     """A durable SQLite FIFO for each device."""
 
@@ -35,6 +43,7 @@ class CloudBacklog:
         self._operations: set[asyncio.Task[Any]] = set()
         self._queued_devices: set[str] = set()
         self._pending_writes: Counter[str] = Counter()
+        self._refresh_tokens: dict[str, int] = {}
 
     @property
     def available(self) -> bool:
@@ -54,11 +63,11 @@ class CloudBacklog:
 
     async def open(self) -> None:
         """Open the database and load the pending state before serving traffic."""
-        await self._run(self._open, on_success=self._queued_devices.update)
+        await self._run(self._open, on_success=self._restore_cache)
 
     async def close(self) -> None:
         """Complete outstanding operations and release the database connection."""
-        await self._run(self._close, on_success=lambda _: self._queued_devices.clear())
+        await self._run(self._close, on_success=self._clear_cache)
 
     async def put(self, device_id: str, frame: bytes) -> None:
         """Commit the original frame once per device while it remains queued."""
@@ -81,14 +90,71 @@ class CloudBacklog:
 
     async def acknowledge(self, device_id: str, sequence: int) -> bool:
         """Remove only the acknowledged head of the specified device's FIFO."""
-        def update_pending(result: tuple[bool, bool]) -> None:
-            if not result[1]:
-                self._queued_devices.discard(device_id)
+        outcome = await self._retire(device_id, sequence, None)
+        return outcome.removed
 
-        deleted, _ = await self._run(
-            lambda: self._acknowledge(device_id, sequence), on_success=update_pending,
+    async def discard_nack(self, device_id: str, sequence: int, limit: int) -> NackOutcome:
+        """Count a terminal NACK once and abandon the batch when the streak reaches the limit."""
+        if limit < 1:
+            raise ValueError("Replay NACK streak limit must be positive")
+        return await self._retire(device_id, sequence, limit)
+
+    def recovery_refresh_token(self, device_id: str) -> int | None:
+        """Return the durable pending refresh token for the device."""
+        return self._refresh_tokens.get(device_id)
+
+    async def claim_recovery_refresh(self, device_id: str, token: int) -> bool:
+        """Consume this exact token before sending a single recovery refresh."""
+        operation = asyncio.create_task(self._change_recovery_refresh(device_id, token, pending=False))
+        try:
+            return await asyncio.shield(operation)
+        except asyncio.CancelledError:
+            # Cancellation of the poll happens before its SA can be written.
+            try:
+                if await operation:
+                    await self.restore_recovery_refresh(device_id, token)
+            except (OSError, sqlite3.Error):
+                _LOGGER.exception("Could not undo cancelled archive refresh claim")
+            raise
+
+    async def restore_recovery_refresh(self, device_id: str, token: int) -> bool:
+        """Let the claimant restore an exact token if sending was never attempted."""
+        return await self._change_recovery_refresh(device_id, token, pending=True)
+
+    async def _change_recovery_refresh(self, device_id: str, token: int, *, pending: bool) -> bool:
+        changed, _ = await self._run(
+            lambda: self._set_refresh_pending(device_id, token, pending),
+            on_success=lambda result: self._cache_refresh(device_id, result[1]),
         )
-        return deleted
+        return changed
+
+    async def _retire(self, device_id: str, sequence: int, nack_limit: int | None) -> NackOutcome:
+        def update_cache(result: tuple[NackOutcome, bool, int | None]) -> None:
+            if result[1]:
+                self._queued_devices.add(device_id)
+            else:
+                self._queued_devices.discard(device_id)
+            self._cache_refresh(device_id, result[2])
+
+        outcome, _, _ = await self._run(
+            lambda: self._retire_head(device_id, sequence, nack_limit), on_success=update_cache,
+        )
+        return outcome
+
+    def _cache_refresh(self, device_id: str, token: int | None) -> None:
+        if token is None:
+            self._refresh_tokens.pop(device_id, None)
+        else:
+            self._refresh_tokens[device_id] = token
+
+    def _restore_cache(self, snapshot: tuple[set[str], dict[str, int]]) -> None:
+        devices, refreshes = snapshot
+        self._queued_devices.update(devices)
+        self._refresh_tokens.update(refreshes)
+
+    def _clear_cache(self, _: None) -> None:
+        self._queued_devices.clear()
+        self._refresh_tokens.clear()
 
     async def _run(
         self, operation: Callable[[], _Result], *,
@@ -129,9 +195,9 @@ class CloudBacklog:
             raise RuntimeError("Cloud backlog database is not open")
         return self._connection
 
-    def _open(self) -> set[str]:
+    def _open(self) -> tuple[set[str], dict[str, int]]:
         if self._connection is not None:
-            return self._queued_devices.copy()
+            return self._queued_devices.copy(), self._refresh_tokens.copy()
         connection = sqlite3.connect(self._path, check_same_thread=False)
         try:
             connection.execute("PRAGMA synchronous=FULL")
@@ -151,13 +217,25 @@ class CloudBacklog:
                 connection.execute("""
                     CREATE INDEX IF NOT EXISTS cloud_backlog_device_sequence ON cloud_backlog (device_id, sequence)
                 """)
+                connection.execute("""
+                    CREATE TABLE IF NOT EXISTS cloud_replay_state (
+                        device_id TEXT PRIMARY KEY,
+                        batch_through INTEGER,
+                        nack_streak INTEGER NOT NULL DEFAULT 0,
+                        refresh_token INTEGER,
+                        refresh_pending INTEGER NOT NULL DEFAULT 0
+                    )
+                """)
                 devices = connection.execute("SELECT DISTINCT device_id FROM cloud_backlog")
                 queued_devices = {device for (device,) in devices}
+                refreshes = dict(connection.execute("""
+                    SELECT device_id, refresh_token FROM cloud_replay_state WHERE refresh_pending = 1
+                """))
         except sqlite3.Error:
             connection.close()
             raise
         self._connection = connection
-        return queued_devices
+        return queued_devices, refreshes
 
     @staticmethod
     def _migrate_attempts(connection: sqlite3.Connection) -> None:
@@ -198,21 +276,76 @@ class CloudBacklog:
             """, (device_id, sequence, limit, device_id)).rowcount
             if updated != 1:
                 return None
+            connection.execute("""
+                INSERT INTO cloud_replay_state (device_id, batch_through)
+                VALUES (?, (SELECT MAX(sequence) FROM cloud_backlog WHERE device_id = ?))
+                ON CONFLICT (device_id) DO UPDATE SET batch_through = excluded.batch_through, nack_streak = 0
+                WHERE cloud_replay_state.batch_through IS NULL OR cloud_replay_state.batch_through < ?
+            """, (device_id, device_id, sequence))
             row = connection.execute(
                 "SELECT attempts FROM cloud_backlog WHERE device_id = ? AND sequence = ?",
                 (device_id, sequence),
             ).fetchone()
         return int(row[0])
 
-    def _acknowledge(self, device_id: str, sequence: int) -> tuple[bool, bool]:
+    def _retire_head(
+        self, device_id: str, sequence: int, nack_limit: int | None,
+    ) -> tuple[NackOutcome, bool, int | None]:
         connection = self._db()
         with connection:
             deleted = connection.execute("""
                 DELETE FROM cloud_backlog
                 WHERE device_id = ? AND sequence = ?
                   AND sequence = (SELECT MIN(sequence) FROM cloud_backlog WHERE device_id = ?)
-            """, (device_id, sequence, device_id)).rowcount
+                  AND (? IS NULL OR (attempts > 0 AND sequence <= (
+                    SELECT batch_through FROM cloud_replay_state WHERE device_id = ?
+                  )))
+            """, (device_id, sequence, device_id, nack_limit, device_id)).rowcount == 1
+            abandoned = self._record_replay_outcome(connection, device_id, nack_limit) if deleted else None
             has_rows = connection.execute(
                 "SELECT 1 FROM cloud_backlog WHERE device_id = ? LIMIT 1", (device_id,),
             ).fetchone() is not None
-        return deleted == 1, has_rows
+            token = self._read_refresh_token(connection, device_id)
+        return NackOutcome(deleted, abandoned), has_rows, token
+
+    @staticmethod
+    def _record_replay_outcome(
+        connection: sqlite3.Connection, device_id: str, nack_limit: int | None,
+    ) -> int | None:
+        if nack_limit is None:
+            connection.execute("UPDATE cloud_replay_state SET nack_streak = 0 WHERE device_id = ?", (device_id,))
+            return None
+        batch_through, previous_streak = connection.execute("""
+            SELECT batch_through, nack_streak FROM cloud_replay_state WHERE device_id = ?
+        """, (device_id,)).fetchone()
+        if previous_streak + 1 < nack_limit:
+            connection.execute("""
+                UPDATE cloud_replay_state SET nack_streak = nack_streak + 1 WHERE device_id = ?
+            """, (device_id,))
+            return None
+        abandoned = connection.execute("""
+            DELETE FROM cloud_backlog WHERE device_id = ? AND sequence <= ?
+        """, (device_id, batch_through)).rowcount
+        connection.execute("""
+            UPDATE cloud_replay_state
+            SET batch_through = NULL, nack_streak = 0, refresh_token = ?, refresh_pending = 1
+            WHERE device_id = ?
+        """, (batch_through, device_id))
+        return abandoned
+
+    @staticmethod
+    def _read_refresh_token(connection: sqlite3.Connection, device_id: str) -> int | None:
+        row = connection.execute("""
+            SELECT refresh_token FROM cloud_replay_state WHERE device_id = ? AND refresh_pending = 1
+        """, (device_id,)).fetchone()
+        return row[0] if row is not None else None
+
+    def _set_refresh_pending(self, device_id: str, token: int, pending: bool) -> tuple[bool, int | None]:
+        connection = self._db()
+        with connection:
+            updated = connection.execute("""
+                UPDATE cloud_replay_state SET refresh_pending = ?
+                WHERE device_id = ? AND refresh_token = ? AND refresh_pending <> ?
+            """, (pending, device_id, token, pending)).rowcount
+            current_token = self._read_refresh_token(connection, device_id)
+        return updated == 1, current_token

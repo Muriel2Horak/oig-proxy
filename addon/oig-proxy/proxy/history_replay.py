@@ -6,7 +6,7 @@ import asyncio
 from datetime import datetime
 
 from protocol.frame import FRAME_END, MAX_FRAME_BYTES
-from protocol.ver_profile import native_frame_fields
+from protocol.ver_profile import _protocol_stamps, native_frame_fields
 
 HISTORY_TABLES = frozenset({
     "tbl_ac_in", "tbl_ac_in2", "tbl_ac_in_b", "tbl_ac_out", "tbl_batt",
@@ -14,10 +14,11 @@ HISTORY_TABLES = frozenset({
 })
 HISTORY_TAGS = tuple(f"<TblName>{table}</TblName>".encode("ascii") for table in HISTORY_TABLES)
 REPLY_TIMEOUT_S = 10.0
+HISTORY_MAX_AGE_S = 3 * 60 * 60
 
 
-def history_device(frame: bytes) -> str | None:
-    """Return the origin of a CRC-valid, timestamped measurement table."""
+def _history_measurement(frame: bytes) -> tuple[str, str, int] | None:
+    """Return the device, native timestamp text and calendar year of a measurement."""
     fields = native_frame_fields(frame, allow_repeated_identity=False)
     if not fields or fields.get("TblName") not in HISTORY_TABLES:
         return None
@@ -27,11 +28,34 @@ def history_device(frame: bytes) -> str | None:
     sequence = fields.get("ID_Set", "")
     if not device or not sequence.isascii() or not sequence.isdecimal():
         return None
+    source_time = fields.get("DT", "")
     try:
-        datetime.fromisoformat(fields.get("DT", ""))
+        year = datetime.fromisoformat(source_time).year
     except ValueError:
         return None
-    return device
+    return device, source_time, year
+
+
+def history_device(frame: bytes) -> str | None:
+    """Return the origin of a CRC-valid, timestamped measurement table."""
+    measurement = _history_measurement(frame)
+    return measurement[0] if measurement is not None else None
+
+
+def is_expired_history(frame: bytes, *, now: float) -> bool:
+    """Check age against every possible Prague or explicitly offset instant.
+
+    A current clock correction cannot date rows from a previous clock epoch.
+    Missing wall times and RTC reset dates cannot establish age.
+    """
+    measurement = _history_measurement(frame)
+    if measurement is None:
+        return False
+    _, source_time, year = measurement
+    if year <= 1970 or len(source_time) <= 10:
+        return False
+    stamps = _protocol_stamps(source_time)
+    return bool(stamps) and max(stamps) < now - HISTORY_MAX_AGE_S
 
 
 async def upload_history(host: str, port: int, frame: bytes, connect_timeout: float) -> bytes:

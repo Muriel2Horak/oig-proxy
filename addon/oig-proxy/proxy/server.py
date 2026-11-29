@@ -16,8 +16,9 @@ import sqlite3
 import sys
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from math import floor
 from typing import Any
 
@@ -41,8 +42,9 @@ try:
     from .cloud_backlog import BacklogEntry, CloudBacklog
     from .dns_resolve import DEFAULT_DNS_SERVER, resolve_a_record
     from .history_replay import (
-        HISTORY_TABLES, HISTORY_TAGS, history_device, history_reply_issue, upload_history,
+        HISTORY_TABLES, HISTORY_TAGS, history_device, history_reply_issue, is_expired_history, upload_history,
     )
+    from .live_measurement_ack import LiveMeasurementAck
     from .mode import ModeManager
     from .local_ack import build_local_ack
 except ImportError:
@@ -69,8 +71,9 @@ except ImportError:
     from proxy.cloud_backlog import BacklogEntry, CloudBacklog  # type: ignore[no-redef]
     from proxy.dns_resolve import DEFAULT_DNS_SERVER, resolve_a_record  # type: ignore[no-redef]
     from proxy.history_replay import (  # type: ignore[no-redef]
-        HISTORY_TABLES, HISTORY_TAGS, history_device, history_reply_issue, upload_history,
+        HISTORY_TABLES, HISTORY_TAGS, history_device, history_reply_issue, is_expired_history, upload_history,
     )
+    from proxy.live_measurement_ack import LiveMeasurementAck  # type: ignore[no-redef]
     from proxy.mode import ModeManager  # type: ignore[no-redef]
     from proxy.local_ack import build_local_ack  # type: ignore[no-redef]
 
@@ -88,6 +91,8 @@ logger = logging.getLogger(__name__)
 TRACE_LEVEL = 5
 CLOUD_REPLAY_INTERVAL_S = 10.0
 CLOUD_REPLAY_ATTEMPT_LIMIT = 2
+CLOUD_REPLAY_BATCH_NACK_LIMIT = 3
+_LIVE_MEASUREMENT_TABLES = HISTORY_TABLES | {"tbl_actual"}
 TRANSPORT_RESULT_VALUES = frozenset({"ACK", "END"})
 SETTING_POLL_TAGS = tuple(f"<Result>{result}</Result>".encode("ascii") for result in BOX_POLL_RESULTS)
 # NOTE: kept in sync with sensor/processor.py:TRANSPORT_METADATA_KEYS. Not extracted
@@ -186,6 +191,7 @@ class _SessionTraffic:
     cloud_started: bool = False
     cloud_verified: bool = False
     probe: _CloudProbe | None = None
+    live_ack: LiveMeasurementAck = field(default_factory=LiveMeasurementAck)
 
     @property
     def started(self) -> bool:
@@ -309,6 +315,7 @@ class ProxyServer:
         self._archive_order = asyncio.Lock()
         self._archive_ready = asyncio.Event()
         self._replay_task: asyncio.Task[None] | None = None
+        self._archive_refresh_ready: tuple[str, int, int] | None = None
 
         self._start_time: float = time.time()
         self.frames_received: int = 0
@@ -497,7 +504,7 @@ class ProxyServer:
     async def _reserve_history_attempt(
         self, backlog: CloudBacklog, expected: str,
     ) -> tuple[BacklogEntry, int] | None:
-        row = await backlog.oldest(expected)
+        row = await self._oldest_unexpired_history(backlog, expected)
         if row is None:
             return None
         provider = self._device_id_provider
@@ -511,6 +518,16 @@ class ProxyServer:
         if attempt is None or row.device_id != provider():
             return None
         return row, attempt
+
+    async def _oldest_unexpired_history(self, backlog: CloudBacklog, device_id: str) -> BacklogEntry | None:
+        """Remove expired heads without using upload attempts or the inter-send delay."""
+        now = time.time()
+        while (row := await backlog.oldest(device_id)) is not None:
+            if not is_expired_history(row.frame, now=now):
+                return row
+            if await backlog.discard(row.device_id, row.sequence):
+                logger.info("Cloud history item %s expired before replay", row.sequence)
+        return None
 
     async def _upload_history_failure(self, frame: bytes) -> str | None:
         try:
@@ -528,10 +545,22 @@ class ProxyServer:
         if attempt < CLOUD_REPLAY_ATTEMPT_LIMIT:
             logger.info("Cloud history item %s retained after attempt %s/%s: reason=%s",
                         row.sequence, attempt, CLOUD_REPLAY_ATTEMPT_LIMIT, reason)
-        elif await backlog.discard(row.device_id, row.sequence):
+            return
+        discarded = await ProxyServer._discard_failed_replay(backlog, row, reason)
+        if discarded:
             table = infer_table_name(row.frame.decode("utf-8", errors="replace"))
             logger.warning("Cloud history item %s (%s) discarded after %s attempts: reason=%s",
                            row.sequence, table, attempt, reason)
+
+    @staticmethod
+    async def _discard_failed_replay(backlog: CloudBacklog, row: BacklogEntry, reason: str) -> bool:
+        if reason != "nack":
+            return await backlog.discard(row.device_id, row.sequence)
+        result = await backlog.discard_nack(row.device_id, row.sequence, CLOUD_REPLAY_BATCH_NACK_LIMIT)
+        if result.abandoned_remaining is not None:
+            logger.warning("Cloud history batch abandoned for box %s after %s consecutive NACKs; discarded %s remaining items",
+                           row.device_id, CLOUD_REPLAY_BATCH_NACK_LIMIT, result.abandoned_remaining)
+        return result.removed
 
     def _close_idle_offline_connections(self) -> None:
         for writer in self._offline_writers:
@@ -1091,6 +1120,7 @@ class ProxyServer:
         try:
             self._record_cloud_requests(frames, conn_id)
             cloud_writer.write(data)
+            self._note_recovery_measurements(traffic, session_id, data, frames)
             if frames and traffic is not None and traffic.probe is not None:
                 # A reply may already arrive while the upstream drain yields.
                 traffic.probe.note_box_frame()
@@ -1105,6 +1135,40 @@ class ProxyServer:
             self._note_cloud_write_error(session_id, exc)
             return False
         return True
+
+    def _note_recovery_measurements(
+        self, traffic: _SessionTraffic | None, session_id: str | None, data: bytes, frames: list[bytes],
+    ) -> None:
+        backlog = self._cloud_backlog
+        if traffic is None or backlog is None or self._request_readback is None:
+            return
+        device_id = self._recovery_flow_device(session_id)
+        token = backlog.recovery_refresh_token(device_id) if device_id is not None else None
+        candidate = None
+        if (device_id is not None and token is not None and len(frames) == 1
+                and data.strip(b"\r\n") == frames[0].rstrip(b"\r\n")):
+            candidate = partial(self._recovery_measurement, device_id, token, self.mode_manager.cloud_epoch)
+        if data.strip(b"\r\n"):
+            traffic.live_ack.note_forwarded(frames or [data], candidate)
+
+    def _recovery_flow_device(self, session_id: str | None) -> str | None:
+        if session_id is None or self._device_id_provider is None:
+            return None
+        if session_id in self._box_devices:
+            return self._bound_box_device(session_id)
+        return self._device_id_provider()
+
+    def _recovery_measurement(
+        self, device_id: str, token: int, epoch: int, frame: bytes,
+    ) -> tuple[str, int, int] | None:
+        fields = native_frame_fields(frame)
+        delivery = self.twin_delivery
+        if (delivery is None or fields is None or fields.get("TblName") not in _LIVE_MEASUREMENT_TABLES
+                or fields.get("ID_Device") != device_id or fields.get("ID_SubD", "0") != "0"
+                or fields.get("Reason") != "Table" or "Result" in fields or "TblItem" in fields):
+            return None
+        _, stamp = delivery.box_readback_time(device_id, fields.get("DT", ""))
+        return (device_id, token, epoch) if stamp is not None else None
 
     async def _drain_box_bytes(
         self, cloud_writer: asyncio.StreamWriter, session_id: str | None,
@@ -1235,7 +1299,19 @@ class ProxyServer:
                 return verified
             if verify_response and not verified:
                 verified = native_frame_fields(frame, allow_repeated_identity=False) is not None
+            self._note_recovery_ack(traffic, session_id, frame)
             self._observe_cloud_frame(frame, peer, session_id, conn_id)
+
+    def _note_recovery_ack(self, traffic: _SessionTraffic | None, session_id: str | None, frame: bytes) -> None:
+        if traffic is None or self._cloud_backlog is None or self._request_readback is None:
+            return
+        match = traffic.live_ack.note_reply(frame)
+        if match is None:
+            return
+        device_id, token, epoch = match
+        if (epoch == self.mode_manager.cloud_epoch and self._recovery_flow_device(session_id) == device_id
+                and self._cloud_backlog.recovery_refresh_token(device_id) == token):
+            self._archive_refresh_ready = device_id, token, epoch
 
     def _bound_box_device(self, session_id: str | None) -> str | None:
         if session_id is None or self._device_id_provider is None:
@@ -1648,7 +1724,8 @@ class ProxyServer:
         if delivery is None:
             return False
         request_readback = self._request_readback
-        automatic = self._automatic_readback_due(offline)
+        recovery_token = self._archive_refresh_token(device_id, offline)
+        automatic = self._automatic_readback_due(self._readback_due(recovery_token, offline=offline))
         if device_id is None:
             expected = self._device_id_provider() if self._device_id_provider is not None else None
             if expected is not None and (automatic or delivery.has_pending(expected)):
@@ -1675,7 +1752,7 @@ class ProxyServer:
 
         def admit_readback() -> bool:
             nonlocal admitted
-            if request_readback is not None and self._readback.is_due():
+            if request_readback is not None and self._readback_due(recovery_token):
                 admitted = request_readback()
             return admitted is not None
 
@@ -1688,8 +1765,9 @@ class ProxyServer:
             if not pending:
                 return False
             setting = pending[0]
-            frame = delivery.build_local_frame(setting, session_id)
-            delivery.bind_local_wire(setting, frame, session_id=session_id, retain_receipt=offline)
+            frame = await self._prepare_local_setting(
+                delivery, setting, box_writer, session_id, offline, recovery_token, admitted,
+            )
         except ValueError:
             delivery.record_poll_skip(device_id, session_id, "local_wire_invalid", stage="transport")
             return False
@@ -1711,9 +1789,71 @@ class ProxyServer:
             await asyncio.wait_for(box_writer.drain(), max(0, deadline - time.monotonic()))
         return True
 
-    def _automatic_readback_due(self, offline: bool) -> bool:
-        return (not offline and self._request_readback is not None
-                and self._readback.is_due() and not self.parameter_refresh_in_flight())
+    def _archive_refresh_token(self, device_id: str | None, offline: bool) -> int | None:
+        backlog = self._cloud_backlog
+        ready = self._archive_refresh_ready
+        if (offline or self.mode_manager.is_offline() or backlog is None or device_id is None
+                or ready is None or ready[0] != device_id or ready[2] != self.mode_manager.cloud_epoch):
+            return None
+        return ready[1] if backlog.recovery_refresh_token(device_id) == ready[1] else None
+
+    async def _prepare_local_setting(
+        self, delivery: TwinDelivery, setting: TwinSetting, box_writer: asyncio.StreamWriter,
+        session_id: str | None, offline: bool, recovery_token: int | None, admitted: TwinSetting | None,
+    ) -> bytes:
+        """Make the one-shot claim durable before the SA write can reach the BOX."""
+        frame = delivery.build_local_frame(setting, session_id)
+        epoch = self.mode_manager.cloud_epoch
+        claim = await self._claim_archive_refresh(setting, recovery_token, admitted)
+        try:
+            if claim is not None and not self._archive_poll_can_send(delivery, box_writer, setting.device_id, epoch):
+                raise ValueError("Poll slot invalidated while preparing archive recovery SA")
+            delivery.bind_local_wire(setting, frame, session_id=session_id, retain_receipt=offline)
+        except ValueError:
+            if claim is not None:
+                await self._restore_archive_refresh(setting.device_id, claim)
+            raise
+        return frame
+
+    def _archive_poll_can_send(
+        self, delivery: TwinDelivery, box_writer: asyncio.StreamWriter, device_id: str, epoch: int,
+    ) -> bool:
+        return (not box_writer.is_closing() and not self.mode_manager.is_offline()
+                and self.mode_manager.cloud_epoch == epoch and not delivery.is_cloud_inflight(device_id)
+                and not any(self._bound_box_device(flow) == device_id for flow in self._cloud_partial_sessions))
+
+    async def _claim_archive_refresh(
+        self, setting: TwinSetting, token: int | None, admitted: TwinSetting | None,
+    ) -> int | None:
+        backlog = self._cloud_backlog
+        if backlog is None or token is None or (setting.table, setting.key, setting.value) != _SA_TARGET:
+            return None
+        if self._archive_refresh_token(setting.device_id, offline=False) != token:
+            if admitted is not None:
+                raise ValueError("Archive recovery SA no longer has live confirmation")
+            return None
+        try:
+            claimed = await backlog.claim_recovery_refresh(setting.device_id, token)
+        except (OSError, sqlite3.Error) as exc:
+            if admitted is not None:
+                raise ValueError("Archive recovery SA claim could not be persisted") from exc
+            return None
+        if not claimed and admitted is not None:
+            raise ValueError("Archive recovery SA has already been claimed or replaced")
+        return token if claimed else None
+
+    async def _restore_archive_refresh(self, device_id: str, token: int) -> None:
+        if self._cloud_backlog is not None:
+            try:
+                await self._cloud_backlog.restore_recovery_refresh(device_id, token)
+            except (OSError, sqlite3.Error):
+                logger.exception("Could not restore archive recovery SA after pre-wire failure")
+
+    def _automatic_readback_due(self, needs_readback: bool) -> bool:
+        return needs_readback and self._request_readback is not None and not self.parameter_refresh_in_flight()
+
+    def _readback_due(self, recovery_token: int | None, *, offline: bool = False) -> bool:
+        return not offline and (recovery_token is not None or self._readback.is_due())
 
     @staticmethod
     def _record_transport_skip(
