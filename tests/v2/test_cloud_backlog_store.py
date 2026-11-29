@@ -202,6 +202,7 @@ async def test_legacy_database_migrates_attempts_without_changing_original_rows(
 
     store = CloudBacklog(path)
     await store.open()
+    assert store.recovery_refresh_token("box-a") is None
     entry = await store.oldest("box-a")
     assert entry is not None and entry.attempts == 0
     assert (entry.sequence, entry.device_id, entry.frame) == (7, "box-a", b"original\r\n")
@@ -223,6 +224,188 @@ async def test_legacy_database_migrates_attempts_without_changing_original_rows(
     added = await store.oldest("box-b")
     assert restored is not None and restored.attempts == 1
     assert added is not None and added.attempts == 0
+    await store.close()
+
+
+async def _reject_history_head(store, device_id="box-a"):
+    entry = await store.oldest(device_id)
+    assert entry is not None
+    assert await store.reserve_attempt(device_id, entry.sequence, 2) == 1
+    assert await store.reserve_attempt(device_id, entry.sequence, 2) == 2
+    return entry, await store.discard_nack(device_id, entry.sequence, 3)
+
+
+@pytest.mark.asyncio
+async def test_repeated_nacks_abandon_only_the_frozen_device_batch(tmp_path):
+    """Preserve the NACK streak and batch boundary across restarts and new writes."""
+    path = str(tmp_path / "backlog.db")
+    store = CloudBacklog(path)
+    await store.open()
+    for payload in (b"one", b"two", b"three", b"four", b"five"):
+        await store.put("box-a", payload)
+    await store.put("box-b", b"independent")
+
+    first, result = await _reject_history_head(store)
+    assert result.removed and result.abandoned_remaining is None
+    duplicate = await store.discard_nack("box-a", first.sequence, 3)
+    assert not duplicate.removed and duplicate.abandoned_remaining is None
+    await store.put("box-a", b"next batch")
+    second, result = await _reject_history_head(store)
+    assert second.frame == b"two"
+    assert result.removed and result.abandoned_remaining is None
+    assert store.recovery_refresh_token("box-a") is None
+    await store.close()
+
+    reopened = CloudBacklog(path)
+    await reopened.open()
+    third, result = await _reject_history_head(reopened)
+    assert third.frame == b"three"
+    assert result.removed and result.abandoned_remaining == 2
+    newest = await reopened.oldest("box-a")
+    assert newest is not None and newest.frame == b"next batch"
+    other_box = await reopened.oldest("box-b")
+    assert other_box is not None and other_box.frame == b"independent"
+    token = reopened.recovery_refresh_token("box-a")
+    assert token is not None and third.sequence < token < newest.sequence
+    assert reopened.recovery_refresh_token("box-b") is None
+    await reopened.close()
+
+    await reopened.open()
+    assert reopened.recovery_refresh_token("box-a") == token
+    assert await reopened.claim_recovery_refresh("box-a", token)
+    assert not await reopened.claim_recovery_refresh("box-a", token)
+    assert reopened.recovery_refresh_token("box-a") is None
+    assert await reopened.restore_recovery_refresh("box-a", token)
+    assert not await reopened.restore_recovery_refresh("box-a", token)
+    assert reopened.recovery_refresh_token("box-a") == token
+    await reopened.close()
+
+    await reopened.open()
+    assert reopened.recovery_refresh_token("box-a") == token
+    assert await reopened.claim_recovery_refresh("box-a", token)
+    await reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_unsent_archive_refresh_claim_is_restored(tmp_path):
+    """A closed poll cannot consume the refresh before sending it."""
+    path = str(tmp_path / "backlog.db")
+    store = CloudBacklog(path)
+    await store.open()
+    for number in range(3):
+        await store.put("box-a", str(number).encode())
+    for _ in range(3):
+        await _reject_history_head(store)
+    token = store.recovery_refresh_token("box-a")
+    assert token is not None
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        claim = asyncio.create_task(store.claim_recovery_refresh("box-a", token))
+        await asyncio.sleep(0)
+        claim.cancel()
+        writer.rollback()
+        with pytest.raises(asyncio.CancelledError):
+            await claim
+    await store.close()
+    await store.open()
+    assert store.recovery_refresh_token("box-a") == token
+    assert await store.claim_recovery_refresh("box-a", token)
+    await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminate", ["acknowledge", "discard"])
+async def test_terminal_non_nack_breaks_the_replay_streak(tmp_path, terminate):
+    """Intervening ACKs or non-NACK discards separate consecutive failures."""
+    store = CloudBacklog(str(tmp_path / "backlog.db"))
+    await store.open()
+    for number in range(7):
+        await store.put("box-a", str(number).encode())
+    for _ in range(2):
+        _, outcome = await _reject_history_head(store)
+        assert outcome.abandoned_remaining is None
+
+    intervening = await store.oldest("box-a")
+    assert intervening is not None
+    assert await store.reserve_attempt("box-a", intervening.sequence, 2) == 1
+    assert await getattr(store, terminate)("box-a", intervening.sequence)
+    for _ in range(2):
+        _, outcome = await _reject_history_head(store)
+        assert outcome.abandoned_remaining is None
+    entry, outcome = await _reject_history_head(store)
+    assert entry.frame == b"5"
+    assert outcome.abandoned_remaining == 1
+    assert not store.pending_for("box-a")
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_next_batch_does_not_inherit_nacks_and_coalesces_an_old_refresh(tmp_path):
+    """Track one refresh for the newest abandoned batch, even with no suffix."""
+    store = CloudBacklog(str(tmp_path / "backlog.db"))
+    await store.open()
+    for number in range(3):
+        await store.put("box-a", str(number).encode())
+    for _ in range(2):
+        _, outcome = await _reject_history_head(store)
+        assert outcome.abandoned_remaining is None
+    for number in range(3, 7):
+        await store.put("box-a", str(number).encode())
+    _, outcome = await _reject_history_head(store)
+    assert outcome.abandoned_remaining == 0
+    older_token = store.recovery_refresh_token("box-a")
+    assert older_token is not None and store.pending_for("box-a")
+
+    for _ in range(2):
+        _, outcome = await _reject_history_head(store)
+        assert outcome.abandoned_remaining is None
+    _, outcome = await _reject_history_head(store)
+    assert outcome.abandoned_remaining == 1
+    token = store.recovery_refresh_token("box-a")
+    assert token is not None and token > older_token
+    assert not await store.claim_recovery_refresh("box-a", older_token)
+    assert not await store.claim_recovery_refresh("box-b", token)
+    assert store.recovery_refresh_token("box-a") == token
+    assert await store.claim_recovery_refresh("box-a", token)
+    assert not await store.restore_recovery_refresh("box-a", older_token)
+    assert not await store.restore_recovery_refresh("box-b", token)
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_batch_failure_rolls_back_head_suffix_and_refresh_together(tmp_path):
+    """A failed bulk deletion leaves the exact FIFO and NACK streak intact."""
+    path = str(tmp_path / "backlog.db")
+    store = CloudBacklog(path)
+    await store.open()
+    for number in range(4):
+        await store.put("box-a", str(number).encode())
+    for _ in range(2):
+        _, outcome = await _reject_history_head(store)
+        assert outcome.abandoned_remaining is None
+    third = await store.oldest("box-a")
+    assert third is not None
+    assert await store.reserve_attempt("box-a", third.sequence, 2) == 1
+    assert await store.reserve_attempt("box-a", third.sequence, 2) == 2
+
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("""
+            CREATE TRIGGER reject_suffix BEFORE DELETE ON cloud_backlog
+            WHEN OLD.frame = X'33'
+            BEGIN SELECT RAISE(ABORT, 'injected suffix failure'); END
+        """)
+        with pytest.raises(sqlite3.IntegrityError, match="injected suffix failure"):
+            await store.discard_nack("box-a", third.sequence, 3)
+        assert store.recovery_refresh_token("box-a") is None
+        retained = await store.oldest("box-a")
+        assert retained is not None
+        assert (retained.sequence, retained.attempts) == (third.sequence, 2)
+        writer.execute("DROP TRIGGER reject_suffix")
+
+    result = await store.discard_nack("box-a", third.sequence, 3)
+    assert result.removed and result.abandoned_remaining == 1
+    assert store.recovery_refresh_token("box-a") is not None
+    assert not store.pending_for("box-a")
     await store.close()
 
 

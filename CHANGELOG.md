@@ -2,6 +2,15 @@
 
 <!-- markdownlint-disable MD024 -->
 
+## [2.2.0-rc.13] - Unreleased
+
+Po návratu OIG Cloudu proxy posílá živá měření průběžně. Z historie vyřadí
+měření starší než tři hodiny a ukončí doposílání dávky, pokud cloud odmítne
+tři různé položky v řadě. Po prvním potvrzeném živém měření si může jednou
+vyžádat čerstvé parametry boxu. Lokální ovládání zůstává experimentální.
+
+[Poznámky k verzi pro uživatele Home Assistantu](addon/oig-proxy/CHANGELOG.md)
+
 ## [2.2.0-rc.12] - Unreleased
 
 Po obnovení spojení s OIG Cloudem proxy předává nová měření hned, i když

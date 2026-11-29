@@ -60,6 +60,17 @@ Položku proxy odstraní po platném potvrzení od OIG Cloudu. Při přerušení
 spojení nebo chybě potvrzení zkusí původní rámec ještě jednou. Po druhém
 neúspěšném pokusu položku vyřadí, zapíše důvod do protokolu a pokračuje
 další položkou. Počet pokusů se ukládá před odesláním a přežije restart.
+Před doposláním proxy vyřadí měření se spolehlivě určeným stářím nad tři
+hodiny. Pokud tři různé položky po sobě skončí výslovným `NACK`, proxy
+ukončí doposílání této dávky a vyřadí její zbytek. Novější položky přijaté
+mimo tuto dávku zůstanou ve frontě.
+
+Po ukončení dávky kvůli `NACK` čeká proxy na potvrzení nového měření
+na běžném cloudovém spojení. Potom může na dalším vhodném dotazu boxu
+odeslat jeden `SA` a obnovit parametry, pokud je místní zápis povolený
+a ověřený. Požadavek `SA` obnovuje parametry. Vyřazená archivní měření
+zůstanou v cloudových grafech nedoplněná.
+
 Fronta obsahuje archivní data sítě, zátěže, FVE, baterie, boxu a střídače.
 Při ručním režimu `offline` se fronta pouze plní a doposílání začne po
 návratu do `hybrid` nebo `online`.

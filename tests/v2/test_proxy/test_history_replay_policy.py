@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 from unittest.mock import AsyncMock
 
 import pytest
@@ -10,7 +11,7 @@ import pytest
 from protocol.frame import build_frame
 from proxy.server import ProxyServer
 from tests.v2.test_cloud_backlog_integration import (
-    ACK, DEVICE, NACK, box_connection, measurement, read_frame, running_proxy,
+    ACK, DEVICE, MEASUREMENT_TIME, NACK, box_connection, measurement, read_frame, running_proxy,
 )
 
 
@@ -119,3 +120,49 @@ async def test_replay_worker_advances_past_permanently_rejected_head(make_config
                 while proxy._cloud_backlog.pending:
                     await asyncio.sleep(0.01)
             assert received.empty()
+
+
+@pytest.mark.asyncio
+async def test_expired_heads_are_discarded_before_replay(make_config, tmp_path, monkeypatch):
+    old = MEASUREMENT_TIME - timedelta(hours=4)
+    current = measurement(3)
+    upload = AsyncMock(return_value=ACK)
+    monkeypatch.setattr("proxy.server.upload_history", upload)
+    config = make_config(cloud_backlog_path=str(tmp_path / "cloud.db"))
+    proxy = ProxyServer(config, device_id_provider=lambda: DEVICE)
+    backlog = proxy._cloud_backlog
+    await backlog.open()
+    try:
+        await backlog.put(DEVICE, measurement(1, measured_at=old))
+        await backlog.put(DEVICE, measurement(2, measured_at=old))
+        await backlog.put(DEVICE, current)
+        await proxy._replay_oldest_history(backlog, DEVICE)
+        assert [args[2] for args, _ in upload.await_args_list] == [current]
+        assert await backlog.oldest(DEVICE) is None
+    finally:
+        await backlog.close()
+
+
+@pytest.mark.asyncio
+async def test_three_explicit_nacks_stop_the_batch_but_not_a_new_batch(make_config, tmp_path, monkeypatch):
+    old_batch = [measurement(i) for i in range(1, 6)]
+    newest = measurement(6)
+    upload = AsyncMock(side_effect=[NACK] * 6 + [ACK])
+    monkeypatch.setattr("proxy.server.upload_history", upload)
+    config = make_config(cloud_backlog_path=str(tmp_path / "cloud.db"))
+    proxy = ProxyServer(config, device_id_provider=lambda: DEVICE)
+    backlog = proxy._cloud_backlog
+    await backlog.open()
+    try:
+        for frame in old_batch:
+            await backlog.put(DEVICE, frame)
+        await proxy._replay_oldest_history(backlog, DEVICE)
+        await backlog.put(DEVICE, newest)
+        for _ in range(5):
+            await proxy._replay_oldest_history(backlog, DEVICE)
+        assert (await backlog.oldest(DEVICE)).frame == newest
+        assert [args[2] for args, _ in upload.await_args_list] == [row for row in old_batch[:3] for _ in range(2)]
+        await proxy._replay_oldest_history(backlog, DEVICE)
+        assert await backlog.oldest(DEVICE) is None
+    finally:
+        await backlog.close()
