@@ -13,6 +13,13 @@
 - **Doposílání historie po výpadku.** Po dvou neúspěšných pokusech proxy
   vyřadí danou archivní položku a pokračuje další. Limit platí i po restartu.
   Pokud měření v grafu chybí, důvod vyřazení najdete v protokolu doplňku.
+- **Návrat z místního režimu.** Pokud se hybridní proxy po výpadku cloudu
+  přepne na místní obsluhu a box na spojení nedodá první úplný rámec,
+  proxy po nastaveném limitu spojení uvolní. Box se může připojit znovu.
+- **Potvrzení nastavení.** Když box sám ukončí FMT, proxy už nevyžaduje
+  potvrzení staré hodnoty. Diagnostika také rozliší chybějící potvrzení
+  příkazu od případu, kdy ho box přijal, ale výslednou hodnotu neohlásil
+  v události. Telemetrie zaznamenává stav ověření místního zápisu a jeho důvod.
 
 [Režimy proxy a doposílání historie](https://github.com/Muriel2Horak/oig-proxy/blob/2.2.0-rc.12/docs/v2/proxy_modes.md)
 [Návod k ovládání v Home Assistantu](https://github.com/Muriel2Horak/oig-proxy/blob/2.2.0-rc.12/docs/v2/local-control.md)

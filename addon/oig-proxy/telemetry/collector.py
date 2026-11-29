@@ -9,11 +9,14 @@ from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from .client import TelemetryClient
 from .settings_audit import SettingStep, SettingsAuditRecord, record_to_dict
+
+if TYPE_CHECKING:
+    from protocol.ver_profile import ProfileStatus
 
 logger = logging.getLogger(__name__)
 _BOX_TIME_ZONE = ZoneInfo("Europe/Prague")
@@ -74,6 +77,7 @@ class TelemetryCollector:
         self._get_cloud_session_connected = get_cloud_session_connected
         self._consume_set_commands = consume_set_commands
         self._get_background_tasks = get_background_tasks
+        self._get_ver_profile_status: Callable[[], ProfileStatus] | None = None
         self._telemetry_enabled = telemetry_enabled
         self._telemetry_mqtt_broker = telemetry_mqtt_broker
         self._telemetry_interval_s = telemetry_interval_s
@@ -122,6 +126,10 @@ class TelemetryCollector:
         self._device_id = device_id
         if self.client:
             self.client.device_id = device_id
+
+    def bind_ver_profile_status(self, get_status: Callable[[], ProfileStatus]) -> None:
+        """Use the same readiness snapshot as Home Assistant status."""
+        self._get_ver_profile_status = get_status
 
     @staticmethod
     def _utc_iso(ts: float | None = None) -> str:
@@ -207,7 +215,7 @@ class TelemetryCollector:
         if self.log_error:
             return
         if record.levelno >= logging.WARNING:
-            self.warning_burst_windows_remaining += 2
+            self.warning_burst_windows_remaining = max(self.warning_burst_windows_remaining, 2)
         try:
             entry = {
                 "_epoch": record.created,
@@ -553,6 +561,12 @@ class TelemetryCollector:
     def _collect_hybrid_sessions(self) -> list[dict[str, Any]]:
         return list(self.hybrid_sessions)
 
+    def _ver_profile_metrics(self) -> dict[str, Any]:
+        if self._get_ver_profile_status is None:
+            return {}
+        status = self._get_ver_profile_status()
+        return {"control_ver": {"ready": status.profile is not None, "reason": status.reason}}
+
     def _collect_and_clear_window_metrics(self, logs: list[dict[str, Any]]) -> dict[str, Any]:
         window_metrics = {
             "box_sessions": list(self.box_sessions),
@@ -564,6 +578,7 @@ class TelemetryCollector:
             "stats": self._flush_stats(),
             "logs": logs,
             "settings_audit": list(self.settings_audit),
+            **self._ver_profile_metrics(),
         }
         self.box_sessions.clear()
         self.cloud_sessions.clear()

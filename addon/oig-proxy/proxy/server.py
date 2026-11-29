@@ -176,6 +176,10 @@ class _CloudProbe:
         self._timer.cancel()
 
 
+class _OfflineFirstFrameTimeout(Exception):
+    """A fallback connection supplied no complete BOX frame before its deadline."""
+
+
 @dataclass
 class _SessionTraffic:
     box_started: bool = False
@@ -783,8 +787,8 @@ class ProxyServer:
 
                     cloud_disconnect_reason = cloud_reason
                     box_disconnect_reason = f"cloud_{cloud_reason}"
-                    timed_out = cloud_reason in {"box_first_frame_timeout", "reply_timeout"}
-                    upstream_failed = timed_out or cloud_reason in {"eof", "read_error"}
+                    cloud_read_failures = {"eof", "read_error"}
+                    upstream_failed = cloud_reason in cloud_read_failures | {"box_first_frame_timeout", "reply_timeout"}
                     if (upstream_failed and not traffic.cloud_verified and traffic.probe is not None
                             and not self.mode_manager.is_offline()):
                         # A different session already proved that the Cloud recovered.
@@ -795,7 +799,7 @@ class ProxyServer:
                         cloud_disconnect_reason = f"{cloud_reason}_{phase}"
                         if cloud_reason == "reply_timeout":
                             self.cloud_timeouts += 1
-                        elif not timed_out:
+                        elif cloud_reason in cloud_read_failures:
                             self.cloud_errors += 1
                         self.mode_manager.record_failure(reason=cloud_disconnect_reason)
                     elif cloud_reason == "read_error":
@@ -835,7 +839,8 @@ class ProxyServer:
                 local_getactual_task = self._start_local_getactual_task(
                     box_writer, conn_id=session_conn_id, peer=peer_str,
                 )
-            await self._pipe_box_offline(box_reader, box_writer, peer, session_id=session_id)
+            local_reason = await self._pipe_box_offline(box_reader, box_writer, peer, session_id=session_id)
+            box_disconnect_reason = local_reason or box_disconnect_reason
         finally:
             self._release_cloud_probe(session_id)
             self._offline_writers.discard(box_writer)
@@ -1919,27 +1924,34 @@ class ProxyServer:
         box_writer: asyncio.StreamWriter,
         peer: tuple,
         session_id: str | None = None,
-    ) -> None:
-        """Read one offline BOX socket until EOF or its Setting exchange ends."""
+    ) -> str | None:
+        """Serve a local BOX socket, limiting the first frame in hybrid fallback."""
         logger.info("OFFLINE mode: handling Box connection from %s:%s (session=%s)", *peer[:2], session_id)
         conn_id = id(asyncio.current_task())
         peer_str = f"{peer[0]}:{peer[1]}"
         buf = bytearray()
+        disconnect_reason = None
+        first_frame_deadline: float | None = None
+        if self.mode_manager.is_hybrid_mode():
+            first_frame_deadline = time.monotonic() + self.config.hybrid_box_first_frame_timeout
         try:
             while True:
-                deadline = self._offline_reply_deadlines.get(id(box_writer))
-                if deadline is None:
-                    data = await box_reader.read(4096)
-                else:
-                    data = await asyncio.wait_for(box_reader.read(4096), max(0, deadline - time.monotonic()))
+                data = await self._read_offline_box(box_reader, box_writer, first_frame_deadline)
                 if not data:
                     break
                 received_at = time.monotonic()
                 buf.extend(data)
-                if await self._handle_offline_frames(
+                close = await self._handle_offline_frames(
                     buf, box_writer, session_id, conn_id=conn_id, peer=peer_str, received_at=received_at,
-                ):
+                )
+                if close is None:
+                    continue
+                first_frame_deadline = None
+                if close:
                     break
+        except _OfflineFirstFrameTimeout:
+            logger.warning("Hybrid offline first BOX frame timed out (session=%s)", session_id)
+            disconnect_reason = "offline_first_frame_timeout"
         except asyncio.TimeoutError:
             logger.warning("Offline Setting reply timed out (session=%s)", session_id)
             if self.twin_delivery is not None:
@@ -1947,16 +1959,38 @@ class ProxyServer:
         except (asyncio.IncompleteReadError, ConnectionResetError, OSError):
             pass
         finally:
-            deadline = self._offline_reply_deadlines.pop(id(box_writer), None)
-            box_writer.close()
-            close_timeout = None if deadline is None else max(0, deadline - time.monotonic())
-            try:
-                await asyncio.wait_for(box_writer.wait_closed(), close_timeout)
-            except asyncio.TimeoutError:
-                box_writer.transport.abort()
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("wait_closed error in offline pipe: %s", exc)
+            await self._close_offline_box(box_writer, immediate=disconnect_reason == "offline_first_frame_timeout")
             logger.info("BOX disconnected (offline): %s:%s", *peer[:2])
+        return disconnect_reason
+
+    async def _read_offline_box(
+        self, box_reader: asyncio.StreamReader, box_writer: asyncio.StreamWriter, first_frame_deadline: float | None,
+    ) -> bytes:
+        """Preserve a pending Setting deadline and the initial hybrid receive budget."""
+        setting_deadline = self._offline_reply_deadlines.get(id(box_writer))
+        if setting_deadline is not None:
+            return await asyncio.wait_for(box_reader.read(4096), max(0, setting_deadline - time.monotonic()))
+        if first_frame_deadline is None or self.mode_manager.force_offline_enabled():
+            return await box_reader.read(4096)
+        try:
+            return await asyncio.wait_for(box_reader.read(4096), max(0, first_frame_deadline - time.monotonic()))
+        except asyncio.TimeoutError as exc:
+            if self.mode_manager.force_offline_enabled():
+                return await box_reader.read(4096)
+            raise _OfflineFirstFrameTimeout from exc
+
+    async def _close_offline_box(self, box_writer: asyncio.StreamWriter, *, immediate: bool) -> None:
+        deadline = self._offline_reply_deadlines.pop(id(box_writer), None)
+        box_writer.close()
+        close_timeout = None if deadline is None else max(0, deadline - time.monotonic())
+        if immediate:
+            close_timeout = 0
+        try:
+            await asyncio.wait_for(box_writer.wait_closed(), close_timeout)
+        except asyncio.TimeoutError:
+            box_writer.transport.abort()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("wait_closed error in offline pipe: %s", exc)
 
     async def _handle_offline_frames(
         self,
@@ -1967,13 +2001,15 @@ class ProxyServer:
         conn_id: int | None = None,
         peer: str | None = None,
         received_at: float | None = None,
-    ) -> bool:
-        """Process offline frames and close the socket after a terminal Setting response."""
+    ) -> bool | None:
+        """Return None until a frame completes, otherwise whether the exchange is terminal."""
+        close = None
         while True:
             buf[:] = buf.lstrip(b"\r\n")
             frame_bytes = extract_frame_from_buffer(buf)
             if frame_bytes is None:
-                return False
+                return close
+            close = False
             text = frame_bytes.decode("utf-8", errors="replace")
             parsed = parse_xml_frame(text)
             table = self._effective_table_name(parsed, text)

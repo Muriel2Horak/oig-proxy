@@ -599,7 +599,7 @@ class TestTwinControlHandlerSettingsAudit:
         assert all(record["audit_id"] == original.audit_id for record in telemetry_collector.settings_audit)
 
     def test_automatic_refresh_rejects_an_existing_manual_refresh(
-        self, handler, telemetry_collector, twin_queue,
+        self, handler, telemetry_collector, twin_queue, caplog,
     ):
         topic = "oig_local/test_device_123/set/tbl_box_prms/SA"
         manual_refresh = handler.admit_message(topic, b"1")
@@ -607,6 +607,8 @@ class TestTwinControlHandlerSettingsAudit:
 
         assert handler.admit_message(topic, b"1", only_if_empty=True) is None
         assert twin_queue.get("tbl_box_prms", "SA") is manual_refresh
+        assert "a command is queued" in caplog.text
+        assert "ver profile unavailable" not in caplog.text
         assert [record["step"] for record in telemetry_collector.settings_audit] == [
             "incoming", "enqueued", "incoming", "rejected_validation",
         ]
@@ -670,7 +672,7 @@ class TestTwinControlHandlerSettingsAudit:
 
 
 @pytest.mark.parametrize("control", ["mode", "ac_charge", "phase_correction"])
-def test_device_profile_is_required_before_command_admission(control):
+def test_device_profile_is_required_before_command_admission(control, caplog):
     queue = TwinQueue()
     options = {}
     if control != "mode":
@@ -692,6 +694,8 @@ def test_device_profile_is_required_before_command_admission(control):
 
     handler._on_message(topic, request)
     assert queue.size() == 0
+    assert "ver profile unavailable" in caplog.text
+    assert "command is queued" not in caplog.text
 
     queue.set_profile_epoch(10, device_id="10001")
     handler._on_message(topic, request)

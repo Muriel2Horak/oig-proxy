@@ -44,6 +44,9 @@ rámce začne běžet `cloud_ack_timeout` na odpověď cloudu. Platný rámec
 z cloudu předaný boxu potvrdí návrat
 do online provozu. Proxy uzavře nečinná místní spojení a rozpracované
 lokální zápisy nechá doběhnout. Když pokus selže, prodleva začne znovu.
+Při zahájení místní obsluhy v hybridu má box stejný čas na první celý
+rámec. Pokud ho nepošle, proxy spojení uzavře, aby se box mohl připojit
+znovu. Navázané lokální spojení po prvním rámci tímto limitem omezené není.
 
 ### Doposlání historie po výpadku
 

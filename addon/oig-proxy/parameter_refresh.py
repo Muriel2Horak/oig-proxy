@@ -6,6 +6,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import tempfile
 import time
 from dataclasses import dataclass
@@ -26,6 +27,8 @@ _READBACK_WAIT_S = 60.0
 SA_READBACK_RESPONSE_S = 120.0
 _NATIVE_TABLE_PERIOD_S = {"tbl_batt_prms": 300.0, "tbl_invertor_prms": 600.0}
 _SA_ONLY_TABLES = frozenset({"tbl_boiler_prms"})
+_FMT_SETTING = ("tbl_batt_prms", "FMT_ON")
+_FMT_OFF_EVENT = re.compile(r"FMT off \[0-Standard \(OFF\)\](?: End)?(?= *(?:\(|$))")
 # Passive confirmation has its own evidence age when no SA is sent.
 PARAMETER_READBACK_EVIDENCE_MAX_AGE_S = 150.0
 _COMMAND_ONLY_FIELDS = frozenset({
@@ -68,6 +71,7 @@ class ParameterReadbackRefresh:
         self._tables: dict[str, tuple[float, dict[str, tuple[float, str]]]] = {}
         self._actual_aliases: dict[tuple[str, str], tuple[float, str]] = {}
         self._box_clock_epoch: int | None = None
+        self._fmt_off_at: float | None = None
 
     def _accept_box_epoch(self, epoch: int) -> bool:
         if self._box_clock_epoch is not None and epoch < self._box_clock_epoch:
@@ -79,6 +83,7 @@ class ParameterReadbackRefresh:
             self._tables.clear()
             self._actual_aliases.clear()
             self._box_clock_epoch = epoch
+            self._fmt_off_at = None
         return True
 
     def note_ack(self, table: str, key: str, value: str | int, *,
@@ -121,12 +126,25 @@ class ParameterReadbackRefresh:
         if stamp is None or fields.get("Reason") != "Table":
             return
         if table == "tbl_events":
-            change = parse_parameter_change(fields.get("Type", ""), fields.get("Content", ""))
-            if change is not None:
-                changed_table, key, value = change
-                self._note_change((changed_table, key), value, stamp)
+            self._observe_event(fields.get("Type", ""), fields.get("Content", ""), stamp)
         elif observation_table(table):
             self._observe_table(table, fields, stamp, actual_aliases)
+
+    def _observe_event(self, event_type: str, content: str, stamp: float) -> None:
+        if event_type == "Factory" and _FMT_OFF_EVENT.match(content):
+            self._note_fmt_off(stamp)
+        elif (change := parse_parameter_change(event_type, content)) is not None:
+            table, key, value = change
+            self._note_change((table, key), value, stamp)
+
+    def _note_fmt_off(self, stamp: float) -> None:
+        """Retire an earlier ON expectation when the BOX reports its own end of formatting."""
+        if self._fmt_off_at is None or stamp > self._fmt_off_at:
+            self._fmt_off_at = stamp
+        pending = self._expected.get(_FMT_SETTING)
+        if pending is not None and stamp > pending.event_at and same_setting_value(pending.value, 1):
+            self._report_outcome(*_FMT_SETTING, pending, "superseded")
+            del self._expected[_FMT_SETTING]
 
     def _observe_table(
         self, table: str, fields: dict[str, str], stamp: float,
@@ -181,13 +199,20 @@ class ParameterReadbackRefresh:
         next_sample = last_sample + (max(0, (stamp - last_sample) // period) + 1) * period
         return now + max(0, next_sample + _READBACK_WAIT_S - self._wall_clock())
 
+    def _eligible_change(self, identity: tuple[str, str], value: str | int, stamp: float) -> bool:
+        table, key = identity
+        if (not observation_table(table) or identity in _COMMAND_ONLY_FIELDS
+                or key.upper().startswith("ERR_")):
+            return False
+        return not (identity == _FMT_SETTING and self._fmt_off_at is not None
+                    and stamp < self._fmt_off_at and same_setting_value(value, 1))
+
     def _note_change(
         self, identity: tuple[str, str], value: str | int, stamp: float, *,
         acknowledged: bool = False,
     ) -> None:
         table, key = identity
-        if (not observation_table(table) or identity in _COMMAND_ONLY_FIELDS
-                or key.upper().startswith("ERR_")):
+        if not self._eligible_change(identity, value, stamp):
             return
         previous = self._expected.get(identity)
         seen = self._latest_readback(identity)

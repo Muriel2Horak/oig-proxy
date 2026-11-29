@@ -84,6 +84,19 @@ class TwinControlHandler:
             return
         self._telemetry_collector.record_setting_audit_step(record)
 
+    def _record_admission_rejection(
+        self, incoming: SettingsAuditRecord, *, only_if_empty: bool,
+    ) -> None:
+        self._record_setting_audit(make_step_record(
+            incoming, SettingStep.REJECTED_VALIDATION, SettingResult.REJECTED,
+        ))
+        reason = "ver profile unavailable"
+        if only_if_empty:
+            reason = (
+                "ver profile unavailable or a command is queued" if self._require_profile else "a command is queued"
+            )
+        logger.warning("Twin setting rejected: %s for %s", reason, incoming.device_id)
+
     def _make_pending_setting_record(self, setting: TwinSetting) -> SettingsAuditRecord:
         record = make_incoming_record(
             device_id=self._device_id,
@@ -212,10 +225,7 @@ class TwinControlHandler:
                 return setting
             self._record_setting_audit(incoming_record)
             if setting is None:
-                self._record_setting_audit(make_step_record(
-                    incoming_record, SettingStep.REJECTED_VALIDATION, SettingResult.REJECTED,
-                ))
-                logger.warning("Twin setting rejected: profile unavailable or a command is queued for %s", expected)
+                self._record_admission_rejection(incoming_record, only_if_empty=only_if_empty)
                 return None
             if previous is not None and previous.audit_id:
                 self._record_setting_audit(make_step_record(

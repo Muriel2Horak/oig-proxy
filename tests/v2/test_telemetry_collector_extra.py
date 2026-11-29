@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import telemetry.collector as telemetry_collector
+from protocol.ver_profile import ProfileStatus, VerProfile
 from telemetry.settings_audit import SettingResult, SettingStep, SettingsAuditRecord
 
 
@@ -35,6 +36,21 @@ def _record_log(collector, *, created: float, level: int, message: str) -> None:
     record = logging.LogRecord("test.logger", level, __file__, 1, message, (), None)
     record.created = created
     collector.record_log_entry(record)
+
+
+def test_control_ver_telemetry_reports_current_readiness_and_reason_only():
+    collector = _make_collector()
+    statuses = iter([
+        ProfileStatus(VerProfile(2, 3), "ready", 9, include_tto=False),
+        ProfileStatus(None, "box_evidence_stale", 10),
+    ])
+    collector.bind_ver_profile_status(lambda: next(statuses))
+
+    ready = collector.collect_metrics()["window_metrics"]["control_ver"]
+    stale = collector.collect_metrics()["window_metrics"]["control_ver"]
+
+    assert ready == {"ready": True, "reason": "ready"}
+    assert stale == {"ready": False, "reason": "box_evidence_stale"}
 
 
 def test_update_device_id_parse_frame_dt_and_version_loading(tmp_path: Path) -> None:

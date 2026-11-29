@@ -8,6 +8,10 @@ Po obnovení spojení s OIG Cloudem proxy předává nová měření hned, i kdy
 ještě doposílá historii. Archivní položku po dvou neúspěšných pokusech
 vyřadí a pokračuje další, takže jediná odmítnutá tabulka nezastaví frontu.
 Vyřazená měření mohou v cloudovém grafu chybět.
+Hybridní proxy zavře tiché místní spojení, pokud box nepošle svůj první
+rámec. Po ukončení FMT boxem už proxy nečeká na starou hodnotu FMT.
+Diagnostika rozlišuje důvod nedostupného lokálního zápisu a situaci,
+kdy box potvrdil cloudový příkaz, ale neposlal výslednou hodnotu v události.
 Lokální ovládání zůstává experimentální.
 
 [Poznámky k verzi pro uživatele Home Assistantu](addon/oig-proxy/CHANGELOG.md)

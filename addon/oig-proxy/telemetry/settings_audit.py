@@ -35,7 +35,7 @@ class SettingStep(str, Enum):
     """Lifecycle steps for a settings audit record.
 
     Terminal steps: superseded, ack_tbl_events, ack_reason_setting, nack,
-    timeout, session_cleared
+    timeout, readback_unconfirmed, session_cleared
     Non-terminal steps: incoming, rejected_not_allowed, rejected_validation,
     enqueued, deliver_selected, injected_box, ack_box_observed
     """
@@ -52,6 +52,7 @@ class SettingStep(str, Enum):
     ACK_REASON_SETTING = "ack_reason_setting"  # Confirmed via cloud reason=Setting
     NACK = "nack"  # BOX or cloud rejected
     TIMEOUT = "timeout"  # No response within timeout window
+    READBACK_UNCONFIRMED = "readback_unconfirmed"  # ACK received without a later value-bearing event
     SESSION_CLEARED = "session_cleared"  # Session ended without ACK
 
 
@@ -78,6 +79,7 @@ TERMINAL_STEPS = frozenset({
     SettingStep.ACK_REASON_SETTING,
     SettingStep.NACK,
     SettingStep.TIMEOUT,
+    SettingStep.READBACK_UNCONFIRMED,
     SettingStep.SESSION_CLEARED,
 })
 
@@ -424,6 +426,7 @@ def _terminal_result_for_step(step: SettingStep) -> SettingResult:
         SettingStep.ACK_REASON_SETTING: SettingResult.CONFIRMED,
         SettingStep.NACK: SettingResult.FAILED,
         SettingStep.TIMEOUT: SettingResult.FAILED,
+        SettingStep.READBACK_UNCONFIRMED: SettingResult.INCOMPLETE,
         SettingStep.SESSION_CLEARED: SettingResult.INCOMPLETE,
     }
     return mapping.get(step, SettingResult.FAILED)
