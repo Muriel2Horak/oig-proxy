@@ -1,5 +1,24 @@
 <!-- markdownlint-disable MD025 -->
 
+# 2.2.0-rc.13
+
+> **Experimentální lokální ovládání OIG Boxu.** Nastavení měníte na vlastní
+> odpovědnost. Před aktualizací si zazálohujte doplněk. Změny nejdřív ověřte
+> ručně na svém boxu. Home Assistant se zapnutými automatickými aktualizacemi
+> může tuto verzi nainstalovat sám.
+
+- **Živá data po výpadku cloudu.** Jakmile se OIG Cloud znovu spojí s boxem,
+  proxy mu průběžně předává nová měření i během doposílání historie.
+- **Odmítnutá historie.** Proxy při doposílání vynechá měření starší než tři
+  hodiny. Když cloud odmítne tři různé položky v řadě, proxy zahodí zbytek
+  rozpracované dávky. Vyřazená měření mohou v cloudových grafech chybět.
+- **Obnova parametrů.** Po ukončení odmítnuté dávky a potvrzení živého
+  měření si proxy na dalším vhodném dotazu boxu jednou vyžádá aktuální
+  parametry. Potřebuje k tomu povolený místní zápis a ověřený profil `ver`.
+
+[Režimy proxy a doposílání historie](https://github.com/Muriel2Horak/oig-proxy/blob/2.2.0-rc.13/docs/v2/proxy_modes.md)
+[Návod k ovládání v Home Assistantu](https://github.com/Muriel2Horak/oig-proxy/blob/2.2.0-rc.13/docs/v2/local-control.md)
+
 # 2.2.0-rc.12
 
 > **Experimentální lokální ovládání OIG Boxu.** Nastavení měníte na vlastní
