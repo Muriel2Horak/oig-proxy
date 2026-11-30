@@ -54,6 +54,12 @@ _COMBINED_ACTUAL_ORDER = (
     "STATX", "ACINB_WR", "ACINB_WS", "ACINB_WT", "ACO_PR", "ACO_PS", "ACO_PT", "ver", "CRC",
 )
 _COMBINED_RECEIPT_TAGS = ("Result", "Rdt", "ID_Device", "ver", "CRC")
+_POLL_ACTUAL_HEADERS = {
+    "IsNewSet": ("Result", "ID_Device", "Lat"),
+    "IsNewFW": ("Result", "ID_Device", "Fw", "Up"),
+    "IsNewWeather": ("Result", "ID_Device", "Geobaseid", "LoadedOn"),
+}
+_ATTACHED_ACTUAL_HEADER = ("TblName", "ID_Set", "DT", "Reason", "ID_Device")
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -187,11 +193,35 @@ def native_frame_identity(raw: bytes) -> str | None:
     return device_id if device_id and _DEVICE_ID.fullmatch(device_id) else None
 
 
+def _has_setting_poll_envelope(wire: _Wire, *, allow_standalone: bool = False) -> bool:
+    identities = wire.order.count("ID_Device")
+    if allow_standalone and identities == 1:
+        return True
+    fields = wire.fields
+    poll_header = _POLL_ACTUAL_HEADERS.get(fields.get("Result", ""))
+    if poll_header is None or wire.ver is None:
+        return False
+    header = poll_header + _ATTACHED_ACTUAL_HEADER
+    return (
+        wire.order[:len(header)] == header and identities == 2
+        and _DEVICE_ID.fullmatch(fields["ID_Device"]) is not None
+        and fields["TblName"] == "tbl_actual" and fields["Reason"] == "Table"
+        and bool(fields["DT"]) and _positive_counter(fields["ID_Set"]) is not None
+    )
+
+
+def native_combined_setting_poll(raw: bytes) -> dict[str, str] | None:
+    """Read an observed IsNew header and attached Actual sharing one Box identity."""
+    wire = _parse(raw, allow_repeated_identity=True)
+    return wire.fields if wire is not None and _has_setting_poll_envelope(wire) else None
+
+
 def matches_setting_poll(raw: bytes, device_id: str, profile: VerProfile) -> bool:
     """Accept only an exact native poll carrying the selected ver profile."""
-    wire = _parse(raw, allow_repeated_identity=False)
+    wire = _parse(raw, allow_repeated_identity=True)
     return (wire is not None and wire.fields.get("Result") in BOX_POLL_RESULTS
-            and wire.fields.get("ID_Device") == device_id and wire.matches(profile))
+            and wire.fields.get("ID_Device") == device_id and wire.matches(profile)
+            and _has_setting_poll_envelope(wire, allow_standalone=True))
 
 
 def parse_setting_reply(raw: bytes, device_id: str, profile: VerProfile) -> dict[str, str] | None:

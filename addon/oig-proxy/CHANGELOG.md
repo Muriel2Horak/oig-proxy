@@ -1,5 +1,22 @@
 <!-- markdownlint-disable MD025 -->
 
+# 2.2.0-rc.14
+
+> **Experimentální lokální ovládání OIG Boxu.** Nastavení měníte na vlastní
+> odpovědnost. Před aktualizací si zazálohujte doplněk a změny nejdřív
+> ověřte ručně na svém boxu.
+
+- **Dobití AC a další místní zápisy.** Proxy umí využít i dotaz boxu
+  `IsNewFW`, `IsNewSet` nebo `IsNewWeather`, který nese aktuální měření.
+  Podporu vybírá podle formátu rámce.
+- **Měření a změny z cloudu.** Původní rámec s měřením putuje přímo do
+  OIG Cloudu. Lokální příkaz může následovat po prostém `END` pro první
+  kombinovaný dotaz na spojení. Pokud cloud pošle změnu nastavení, počasí
+  nebo údaje pro hodiny boxu, proxy je předá a místní příkaz počká na
+  další vhodný dotaz.
+
+[Místní ovládání v Home Assistantu](https://github.com/Muriel2Horak/oig-proxy/blob/2.2.0-rc.14/docs/v2/local-control.md)
+
 # 2.2.0-rc.13
 
 > **Experimentální lokální ovládání OIG Boxu.** Nastavení měníte na vlastní

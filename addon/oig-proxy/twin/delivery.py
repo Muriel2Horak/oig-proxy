@@ -1086,6 +1086,13 @@ class TwinDelivery:
                     request.table, request.key, request.value, device_id, session_id)
         return [selected]
 
+    def release_unsent_selection(self, setting: TwinSetting, session_id: str | None) -> None:
+        """Release a guarded pre-wire selection and leave its queue entry available."""
+        selected = self._local_inflight
+        if (selected is not None and selected.wire_dt is None and selected.session_id == session_id
+                and selected.request.as_setting() == setting):
+            self._finish_local()
+
     def _admit_pending_readback(
         self, device_id: str, session_id: str | None, counters: _CounterState, wire_epoch: int,
         admit_if_idle: Callable[[], bool],

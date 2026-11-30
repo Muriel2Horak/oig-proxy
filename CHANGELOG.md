@@ -2,6 +2,15 @@
 
 <!-- markdownlint-disable MD024 -->
 
+## [2.2.0-rc.14] - Unreleased
+
+Lokální zápisy podporují i boxy, které posílají dotaz `IsNew` a měření
+`tbl_actual` v jednom rámci. Proxy doručí původní rámec do OIG Cloudu
+a při prostém `END` může využít odpověď k místnímu zápisu.
+Lokální ovládání zůstává experimentální.
+
+[Poznámky k verzi pro uživatele Home Assistantu](addon/oig-proxy/CHANGELOG.md)
+
 ## [2.2.0-rc.13] - Unreleased
 
 Po návratu OIG Cloudu proxy posílá živá měření průběžně. Z historie vyřadí
