@@ -1288,7 +1288,8 @@ class TwinDelivery:
         replay_fence = previous is not None and (previous.retry_audit_id is not None or previous.replayed_targets)
         if late and (result != "ACK" or stamp is None and not has_wire_echo):
             return None
-        if previous is not None and not late:
+        # A retained receipt belongs to the event-confirmed write that created this fence.
+        if previous is not None and not late and retained is None:
             # A late unbound NACK can belong to either prior attempt on this socket.
             if replay_fence and result == "NACK" and not has_wire_echo:
                 return None

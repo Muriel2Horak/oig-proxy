@@ -145,6 +145,36 @@ async def test_combined_poll_cloud_fin_does_not_close_the_box_before_its_setting
         assert delivery.inflight() is None and queue.size() == 0
 
 
+async def test_combined_poll_event_before_same_second_ack_keeps_receipt_local(make_config):
+    async with _wire_pair(make_config, receipt_timeout=1.0) as (box, cloud, _, queue, clock):
+        _queue_mode(queue)
+        combined = _combined_poll("IsNewFW", clock)
+        await _write(box[1], combined)
+        await _read_exactly(cloud[0], combined)
+        await _write(cloud[1], _END)
+
+        setting = await asyncio.wait_for(box[0].readuntil(b"</Frame>\r\n"), 2)
+        fields = native_frame_fields(setting)
+        assert fields is not None and fields.get("Reason") == "Setting"
+        stamp = fields["DT"]
+        event = native(
+            f"<TblName>tbl_events</TblName><ID_Device>{TEST_BOX}</ID_Device>"
+            f"<ID_Set>13801000</ID_Set><DT>{stamp}</DT><Reason>Table</Reason><Type>Setting</Type>"
+            "<Content>Remotely : tbl_box_prms / MODE: [0]->[3]</Content>", MODEL,
+        )
+        await _write(box[1], event)
+        await _read_exactly(cloud[0], event)
+        assert queue.size() == 0
+
+        receipt = native(f"<Result>ACK</Result><Rdt>{stamp}</Rdt><Reason>Setting</Reason>", MODEL)
+        following = _later_table(clock)
+        await _write(box[1], receipt + following)
+
+        # Only the following table belongs to Cloud. The local receipt releases its original END.
+        await _read_exactly(cloud[0], following)
+        await _read_exactly(box[0], _END)
+
+
 async def test_combined_firmware_poll_can_deliver_bat_ac_after_a_split_end(make_config):
     async with _wire_pair(make_config) as (box, cloud, delivery, queue, clock):
         queued = queue.enqueue("tbl_box_prms", "BAT_AC", 50, device_id=TEST_BOX, require_profile=True)
