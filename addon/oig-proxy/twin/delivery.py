@@ -1086,6 +1086,13 @@ class TwinDelivery:
                     request.table, request.key, request.value, device_id, session_id)
         return [selected]
 
+    def release_unsent_selection(self, setting: TwinSetting, session_id: str | None) -> None:
+        """Release a guarded pre-wire selection and leave its queue entry available."""
+        selected = self._local_inflight
+        if (selected is not None and selected.wire_dt is None and selected.session_id == session_id
+                and selected.request.as_setting() == setting):
+            self._finish_local()
+
     def _admit_pending_readback(
         self, device_id: str, session_id: str | None, counters: _CounterState, wire_epoch: int,
         admit_if_idle: Callable[[], bool],
@@ -1281,7 +1288,8 @@ class TwinDelivery:
         replay_fence = previous is not None and (previous.retry_audit_id is not None or previous.replayed_targets)
         if late and (result != "ACK" or stamp is None and not has_wire_echo):
             return None
-        if previous is not None and not late:
+        # A retained receipt belongs to the event-confirmed write that created this fence.
+        if previous is not None and not late and retained is None:
             # A late unbound NACK can belong to either prior attempt on this socket.
             if replay_fence and result == "NACK" and not has_wire_echo:
                 return None

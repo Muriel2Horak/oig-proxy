@@ -33,13 +33,16 @@ try:
     from ..protocol.frame import FRAME_END, FRAME_START, MAX_FRAME_BYTES, extract_frame_from_buffer, infer_table_name
     from ..protocol.frames import build_end_time_frame, build_getactual_frame
     from ..protocol.parser import parse_mode_start, parse_parameter_change, parse_xml_frame, same_setting_value
-    from ..protocol.ver_profile import BOX_POLL_RESULTS, native_frame_fields, native_receipt_fields
+    from ..protocol.ver_profile import (
+        BOX_POLL_RESULTS, native_combined_setting_poll, native_frame_fields, native_receipt_fields,
+    )
     from ..settings_constraints import (
         CONTROL_WRITE_WHITELIST, PHASE_CALIBRATION_CONTROLS, PowerControlLimits, validate_setting_value,
     )
     from ..twin.ack_parser import parse_tbl_events_ack
     from ..twin.delivery import TwinDelivery
     from .cloud_backlog import BacklogEntry, CloudBacklog
+    from .combined_poll import PLAIN_CLOUD_END, CombinedPoll
     from .dns_resolve import DEFAULT_DNS_SERVER, resolve_a_record
     from .history_replay import (
         HISTORY_TABLES, HISTORY_TAGS, history_device, history_reply_issue, is_expired_history, upload_history,
@@ -61,7 +64,7 @@ except ImportError:
         parse_mode_start, parse_parameter_change, parse_xml_frame, same_setting_value,
     )
     from protocol.ver_profile import (  # type: ignore[no-redef]
-        BOX_POLL_RESULTS, native_frame_fields, native_receipt_fields,
+        BOX_POLL_RESULTS, native_combined_setting_poll, native_frame_fields, native_receipt_fields,
     )
     from settings_constraints import (  # type: ignore[no-redef]
         CONTROL_WRITE_WHITELIST, PHASE_CALIBRATION_CONTROLS, PowerControlLimits, validate_setting_value,
@@ -69,6 +72,7 @@ except ImportError:
     from twin.ack_parser import parse_tbl_events_ack  # type: ignore[no-redef]
     from twin.delivery import TwinDelivery  # type: ignore[no-redef]
     from proxy.cloud_backlog import BacklogEntry, CloudBacklog  # type: ignore[no-redef]
+    from proxy.combined_poll import PLAIN_CLOUD_END, CombinedPoll  # type: ignore[no-redef]
     from proxy.dns_resolve import DEFAULT_DNS_SERVER, resolve_a_record  # type: ignore[no-redef]
     from proxy.history_replay import (  # type: ignore[no-redef]
         HISTORY_TABLES, HISTORY_TAGS, history_device, history_reply_issue, is_expired_history, upload_history,
@@ -192,6 +196,14 @@ class _SessionTraffic:
     cloud_verified: bool = False
     probe: _CloudProbe | None = None
     live_ack: LiveMeasurementAck = field(default_factory=LiveMeasurementAck)
+    upstream_started: bool = False
+    combined_poll: CombinedPoll | None = None
+
+    def note_box_read(self, data: bytes) -> None:
+        if data:
+            self.box_started = True
+        if self.combined_poll is not None:
+            self.combined_poll.interrupt(data)
 
     @property
     def started(self) -> bool:
@@ -206,6 +218,31 @@ class _BoxCloudFlow:
     capture_id: int
     conn_id: int
     traffic: _SessionTraffic | None
+
+
+@dataclass
+class _CloudBoxFlow:
+    reader: asyncio.StreamReader
+    writer: asyncio.StreamWriter
+    peer: str | None
+    session_id: str | None
+    conn_id: int
+    traffic: _SessionTraffic | None
+    buffer: bytearray = field(default_factory=bytearray)
+    held_prefix: bytes = b""
+
+
+@dataclass(frozen=True)
+class _PollWriteHooks:
+    before_write: Callable[[], None]
+    guard: Callable[[], bool] | None = None
+
+
+@dataclass(frozen=True)
+class _PollReadback:
+    offline: bool
+    recovery_token: int | None
+    admitted: TwinSetting | None
 
 
 def _before_partial_marker(data: bytes, marker: bytes, start: int) -> int:
@@ -310,6 +347,7 @@ class ProxyServer:
         self._box_devices: dict[str, str | None] = {}
         self._offline_writers: set[asyncio.StreamWriter] = set()
         self._offline_reply_deadlines: dict[int, float] = {}
+        self._combined_reply_writers: set[int] = set()
         self.mode_manager = ModeManager(config)
         self._cloud_backlog = self._make_cloud_backlog()
         self._archive_order = asyncio.Lock()
@@ -671,7 +709,7 @@ class ProxyServer:
 
         interval_s = self._local_getactual_interval_s()
         while not box_writer.is_closing():
-            if id(box_writer) in self._offline_reply_deadlines:
+            if self._getactual_paused(box_writer):
                 await asyncio.sleep(interval_s)
                 continue
             frame = build_getactual_frame()
@@ -692,6 +730,9 @@ class ProxyServer:
                 interval_s,
             )
             await asyncio.sleep(interval_s)
+
+    def _getactual_paused(self, writer: asyncio.StreamWriter) -> bool:
+        return id(writer) in self._offline_reply_deadlines or id(writer) in self._combined_reply_writers
 
     def _claim_cloud_attempt(self, session_id: str) -> bool:
         if not self.mode_manager.should_try_cloud():
@@ -978,8 +1019,8 @@ class ProxyServer:
         while True:
             incoming, eof = await self._read_box_for_cloud(box_reader, cloud_writer, tail)
 
-            if incoming and traffic is not None:
-                traffic.box_started = True
+            if traffic is not None:
+                traffic.note_box_read(incoming)
             received_at = time.monotonic()
             # The optional line ending belongs to the previous replaced frame, even
             # when either delimiter byte arrives in a later read.
@@ -1010,7 +1051,8 @@ class ProxyServer:
                 is_archive = self._cloud_backlog is not None and box_writer is not None and any(
                     tag in frame for tag in HISTORY_TAGS
                 )
-                if (is_archive or is_poll and not ambiguous) and send_from < start:
+                flush_before = self._flush_before_box_frame(frame, is_archive, is_poll, ambiguous, traffic)
+                if flush_before and send_from < start:
                     if not await self._forward_box_bytes(
                         data[send_from:start], forwarded_frames, readback_fields, flow,
                     ):
@@ -1027,22 +1069,20 @@ class ProxyServer:
                         return failure
                     send_from = end
                     continue
-                observed = await self._observe_box_stream_frame(
+                observed, consumed = await self._observe_box_stream_frame(
                     frame, flow, allow_local_receipt=start >= prewire_end, received_at=received_at,
                 )
+                if consumed:
+                    send_from = end
+                    if end == len(data):
+                        dropped_delimiter = _pending_replacement_delimiter(frame)
+                    continue
                 if box_writer is not None and is_poll:
-                    try:
-                        replaced = await self._deliver_pending_for_poll(
-                            frame, box_writer, session_id, conn_id=pipe_id, peer=peer_str,
-                            transport_block="ambiguous_box_batch" if ambiguous else None,
-                            buffered_reply=(bool(tail) or start < last_reply_start
-                                            or bool(_buffered_box_bytes(box_reader))),
-                            before_write=record_local_write,
-                        )
-                    except OSError:
-                        # The Box may already have received the Setting. Forward its
-                        # neighbors, and leave this poll owned by the local attempt.
-                        replaced = local_write_failed = True
+                    replaced, failed = await self._dispatch_box_poll(
+                        frame, data, box_writer, box_reader, flow, ambiguous,
+                        bool(tail) or start < last_reply_start, record_local_write,
+                    )
+                    local_write_failed = local_write_failed or failed
                     if replaced:
                         send_from = end
                         if end == len(data):
@@ -1062,6 +1102,59 @@ class ProxyServer:
             if eof:
                 self._write_eof(cloud_writer)
                 return "box_closed"
+
+    @staticmethod
+    def _flush_before_box_frame(
+        frame: bytes, archive: bool, poll: bool, ambiguous: bool, traffic: _SessionTraffic | None,
+    ) -> bool:
+        if archive or poll and not ambiguous:
+            return True
+        combined = traffic.combined_poll if traffic is not None else None
+        return combined is not None and combined.active and _may_acknowledge_setting(frame)
+
+    async def _dispatch_box_poll(
+        self, frame: bytes, data: bytes, box_writer: asyncio.StreamWriter, box_reader: asyncio.StreamReader,
+        flow: _BoxCloudFlow, ambiguous: bool, buffered_reply: bool, before_write: Callable[[], None],
+    ) -> tuple[bool, bool]:
+        if self._offer_combined_poll(frame, data, box_reader, flow):
+            return False, False
+        try:
+            replaced = await self._deliver_pending_for_poll(
+                frame, box_writer, flow.session_id, conn_id=flow.capture_id, peer=flow.peer,
+                transport_block=self._box_poll_blocker(ambiguous, flow.traffic),
+                buffered_reply=buffered_reply or bool(_buffered_box_bytes(box_reader)),
+                hooks=_PollWriteHooks(before_write),
+            )
+        except OSError:
+            # The BOX may have received the Setting. Keep this poll owned and forward its neighbors.
+            return True, True
+        return replaced, False
+
+    def _offer_combined_poll(
+        self, frame: bytes, data: bytes, box_reader: asyncio.StreamReader, flow: _BoxCloudFlow,
+    ) -> bool:
+        """A combined frame always goes upstream. Only its first isolated dialogue can open a slot."""
+        fields = native_combined_setting_poll(frame)
+        if fields is None:
+            return False
+        traffic = flow.traffic
+        delivery = self.twin_delivery
+        device = self._bound_box_device(flow.session_id)
+        if (traffic is not None and not traffic.cloud_started and not traffic.upstream_started
+                and delivery is not None and device == fields["ID_Device"]
+                and not self.mode_manager.is_offline() and not _buffered_box_bytes(box_reader)
+                and data.rstrip(b"\r\n") == frame.rstrip(b"\r\n")):
+            traffic.combined_poll = CombinedPoll(frame, box_reader)
+        return True
+
+    @staticmethod
+    def _box_poll_blocker(ambiguous: bool, traffic: _SessionTraffic | None) -> str | None:
+        if ambiguous:
+            return "ambiguous_box_batch"
+        if (traffic is not None and traffic.combined_poll is not None
+                and not traffic.combined_poll.released.is_set()):
+            return "combined_cloud_pending"
+        return None
 
     @staticmethod
     async def _read_box_for_cloud(
@@ -1093,7 +1186,7 @@ class ProxyServer:
             frame, [frame], flow.cloud_writer, flow.session_id, flow.conn_id, flow.traffic,
         ):
             return "cloud_write_error"
-        observed = await self._observe_box_stream_frame(
+        observed, _ = await self._observe_box_stream_frame(
             frame, flow, allow_local_receipt=allow_local_receipt, received_at=received_at,
         )
         if not await self._drain_box_bytes(
@@ -1120,6 +1213,7 @@ class ProxyServer:
         try:
             self._record_cloud_requests(frames, conn_id)
             cloud_writer.write(data)
+            self._mark_upstream_started(traffic, data)
             self._note_recovery_measurements(traffic, session_id, data, frames)
             if frames and traffic is not None and traffic.probe is not None:
                 # A reply may already arrive while the upstream drain yields.
@@ -1135,6 +1229,11 @@ class ProxyServer:
             self._note_cloud_write_error(session_id, exc)
             return False
         return True
+
+    @staticmethod
+    def _mark_upstream_started(traffic: _SessionTraffic | None, data: bytes) -> None:
+        if traffic is not None and data.strip(b"\r\n"):
+            traffic.upstream_started = True
 
     def _note_recovery_measurements(
         self, traffic: _SessionTraffic | None, session_id: str | None, data: bytes, frames: list[bytes],
@@ -1194,17 +1293,27 @@ class ProxyServer:
     async def _observe_box_stream_frame(
         self, frame: bytes, flow: _BoxCloudFlow,
         *, allow_local_receipt: bool, received_at: float,
-    ) -> _BoxFrameObservation | None:
+    ) -> tuple[_BoxFrameObservation | None, bool]:
         self._capture_frame(frame, "box_to_cloud", conn_id=flow.capture_id, peer=flow.peer)
         observed = await self._process_frame(frame)
-        await self._handle_twin_frames(
+        result = await self._handle_twin_frames(
             frame, flow.session_id, allow_local_receipt=allow_local_receipt, received_at=received_at,
         )
         if observed is not None and observed.fields.get("TblName") == "tbl_events":
             self._observe_parameter_readback(observed, flow.session_id)
         if self.telemetry_collector is not None:
             self.telemetry_collector.record_frame_direction("box_to_proxy")
-        return observed
+        return observed, await self._consume_combined_receipt(flow, result, observed)
+
+    async def _consume_combined_receipt(
+        self, flow: _BoxCloudFlow, result: str | None, observed: _BoxFrameObservation | None,
+    ) -> bool:
+        poll = flow.traffic.combined_poll if flow.traffic is not None else None
+        if poll is None or not await poll.consume(result):
+            return False
+        if observed is not None:
+            self._observe_parameter_readback(observed, flow.session_id)
+        return True
 
     def _record_cloud_requests(self, frames: list[bytes], conn_id: int) -> None:
         collector = self.telemetry_collector
@@ -1235,37 +1344,134 @@ class ProxyServer:
         conn_id: int | None = None,
         traffic: _SessionTraffic | None = None,
     ) -> str:
-        """Forward unchanged cloud bytes; no private transform or injection path."""
+        """Forward Cloud bytes and reserve only a qualified combined-poll terminal reply."""
         peer_str = f"{peer[0]}:{peer[1]}" if peer and len(peer) >= 2 else None
         if conn_id is None:
             conn_id = id(asyncio.current_task())
-        buf = bytearray()
+        flow = _CloudBoxFlow(cloud_reader, box_writer, peer_str, session_id, conn_id, traffic)
         while True:
             try:
                 data = await cloud_reader.read(4096)
             except (asyncio.IncompleteReadError, OSError):
                 return "read_error"
-            if not data:
-                # The connection handler can still reuse an untouched BOX socket.
-                if traffic is None or traffic.started:
-                    self._write_eof(box_writer)
-                return "eof"
-            if traffic is not None:
-                traffic.cloud_started = True
             try:
-                box_writer.write(data)
-                buf.extend(data)
-                self._cloud_partial_sessions.add(session_id)
-                verified = self._observe_cloud_buffer(
-                    buf, peer_str, session_id, conn_id, traffic=traffic,
-                )
-                if not buf:
-                    self._cloud_partial_sessions.discard(session_id)
-                await box_writer.drain()
+                terminal = await self._relay_cloud_read(data, flow)
             except OSError:
                 return "box_write_error"
-            if verified and traffic is not None:
-                self._accept_cloud_recovery(traffic, session_id)
+            if terminal is not None:
+                return terminal
+
+    async def _relay_cloud_read(self, data: bytes, flow: _CloudBoxFlow) -> str | None:
+        traffic = flow.traffic
+        if not data:
+            if flow.held_prefix:
+                flow.writer.write(flow.held_prefix)
+                await flow.writer.drain()
+            # The handler can still reuse an untouched BOX socket.
+            if traffic is None or traffic.started:
+                self._write_eof(flow.writer)
+            return "eof"
+        data = flow.held_prefix + data
+        flow.held_prefix = b""
+        if traffic is not None:
+            traffic.cloud_started = True
+        if self._waits_for_plain_end(data, traffic):
+            flow.held_prefix = data
+            return None
+        combined = self._combined_end_candidate(data, flow.buffer, traffic)
+        if combined is not None:
+            return await self._relay_combined_end(data, flow, combined)
+        if traffic is not None:
+            traffic.combined_poll = None
+        await self._relay_unmodified_cloud(data, flow)
+        return None
+
+    async def _relay_combined_end(
+        self, data: bytes, flow: _CloudBoxFlow, combined: CombinedPoll,
+    ) -> str | None:
+        verified = self._observe_cloud_buffer(
+            bytearray(PLAIN_CLOUD_END), flow.peer, flow.session_id, flow.conn_id, traffic=flow.traffic,
+        )
+        if verified and flow.traffic is not None:
+            self._accept_cloud_recovery(flow.traffic, flow.session_id)
+        terminal = await self._reply_to_combined_end(data, combined, flow)
+        if flow.traffic is not None:
+            flow.traffic.combined_poll = None
+        return terminal
+
+    async def _relay_unmodified_cloud(self, data: bytes, flow: _CloudBoxFlow) -> None:
+        flow.writer.write(data)
+        flow.buffer.extend(data)
+        self._cloud_partial_sessions.add(flow.session_id)
+        verified = self._observe_cloud_buffer(
+            flow.buffer, flow.peer, flow.session_id, flow.conn_id, traffic=flow.traffic,
+        )
+        if not flow.buffer:
+            self._cloud_partial_sessions.discard(flow.session_id)
+        await flow.writer.drain()
+        if verified and flow.traffic is not None:
+            self._accept_cloud_recovery(flow.traffic, flow.session_id)
+
+    @staticmethod
+    def _waits_for_plain_end(data: bytes, traffic: _SessionTraffic | None) -> bool:
+        return (traffic is not None and traffic.combined_poll is not None
+                and not traffic.combined_poll.interrupted
+                and len(data) < len(PLAIN_CLOUD_END) and PLAIN_CLOUD_END.startswith(data))
+
+    @staticmethod
+    def _combined_end_candidate(
+        data: bytes, buf: bytearray, traffic: _SessionTraffic | None,
+    ) -> CombinedPoll | None:
+        poll = traffic.combined_poll if traffic is not None else None
+        if (poll is not None and not poll.interrupted and not buf and data.startswith(PLAIN_CLOUD_END)
+                and data[len(PLAIN_CLOUD_END):] in {b"", b"\r", b"\n", b"\r\n"}):
+            return poll
+        return None
+
+    async def _reply_to_combined_end(self, end: bytes, poll: CombinedPoll, flow: _CloudBoxFlow) -> str | None:
+        """Release a terminal Cloud reply after one local dialogue, if one is needed."""
+        writer_id = id(flow.writer)
+        self._combined_reply_writers.add(writer_id)
+
+        def claim_slot() -> None:
+            poll.active = True
+
+        delivery = self.twin_delivery
+        device_id = self._bound_box_device(flow.session_id)
+        epoch = self.mode_manager.cloud_epoch
+
+        def can_send() -> bool:
+            return (not poll.interrupted and delivery is not None and device_id is not None
+                    and not _buffered_box_bytes(poll.reader) and not _buffered_box_bytes(flow.reader)
+                    and not poll.reader.at_eof() and self._bound_box_device(flow.session_id) == device_id
+                    and self._online_poll_can_send(delivery, flow.writer, device_id, epoch))
+
+        try:
+            sent = can_send() and await self._deliver_pending_for_poll(
+                poll.frame, flow.writer, flow.session_id, conn_id=flow.conn_id, peer=flow.peer,
+                hooks=_PollWriteHooks(claim_slot, can_send),
+            )
+            if sent and not await self._wait_for_combined_receipt(poll, flow.session_id):
+                return "combined_receipt_timeout"
+            flow.writer.write(end)
+            poll.released.set()
+            await flow.writer.drain()
+            return None
+        finally:
+            poll.released.set()
+            self._combined_reply_writers.discard(writer_id)
+
+    async def _wait_for_combined_receipt(self, poll: CombinedPoll, session_id: str | None) -> bool:
+        if poll.receipt.is_set():
+            return True
+        delivery = self.twin_delivery
+        deadline = delivery.local_wire_deadline(session_id) if delivery is not None else None
+        if deadline is None:
+            return False
+        try:
+            return await asyncio.wait_for(poll.receipt.wait(), max(0, deadline - time.monotonic()))
+        except TimeoutError:
+            return False
 
     def _needs_cloud_verification(self, traffic: _SessionTraffic | None) -> bool:
         return (
@@ -1715,7 +1921,7 @@ class ProxyServer:
         offline: bool = False,
         transport_block: str | None = None,
         buffered_reply: bool = False,
-        before_write: Callable[[], None] | None = None,
+        hooks: _PollWriteHooks | None = None,
     ) -> bool:
         """Use a qualified BOX poll slot for exactly one local Setting."""
         delivery = self.twin_delivery
@@ -1766,7 +1972,7 @@ class ProxyServer:
                 return False
             setting = pending[0]
             frame = await self._prepare_local_setting(
-                delivery, setting, box_writer, session_id, offline, recovery_token, admitted,
+                delivery, setting, box_writer, session_id, _PollReadback(offline, recovery_token, admitted), hooks,
             )
         except ValueError:
             delivery.record_poll_skip(device_id, session_id, "local_wire_invalid", stage="transport")
@@ -1774,20 +1980,34 @@ class ProxyServer:
         finally:
             if admitted is not None:
                 delivery.discard_unsent(admitted, "readback_send_aborted")
-        if before_write is not None:
-            before_write()
+        if hooks is not None:
+            hooks.before_write()
         box_writer.write(frame)
         self._track_phase_write(device_id, setting.table, setting.key, setting.audit_id)
         delivery.record_injected_box(setting, device_id, session_id=session_id or "")
         self._track_local_sa(setting, device_id, frame)
         self._capture_frame(frame, "proxy_to_box", conn_id=conn_id, peer=peer)
-        deadline = delivery.local_wire_deadline(session_id) if offline else None
+        deadline = self._local_dispatch_deadline(delivery, session_id, offline, hooks)
+        await self._drain_local_dispatch(box_writer, deadline, offline)
+        return True
+
+    @staticmethod
+    def _local_dispatch_deadline(
+        delivery: TwinDelivery, session_id: str | None, offline: bool, hooks: _PollWriteHooks | None,
+    ) -> float | None:
+        if offline or (hooks is not None and hooks.guard is not None):
+            return delivery.local_wire_deadline(session_id)
+        return None
+
+    async def _drain_local_dispatch(
+        self, box_writer: asyncio.StreamWriter, deadline: float | None, offline: bool,
+    ) -> None:
         if deadline is None:
             await box_writer.drain()
-        else:
-            self._offline_reply_deadlines[writer_id] = deadline
-            await asyncio.wait_for(box_writer.drain(), max(0, deadline - time.monotonic()))
-        return True
+            return
+        if offline:
+            self._offline_reply_deadlines[id(box_writer)] = deadline
+        await asyncio.wait_for(box_writer.drain(), max(0, deadline - time.monotonic()))
 
     def _archive_refresh_token(self, device_id: str | None, offline: bool) -> int | None:
         backlog = self._cloud_backlog
@@ -1799,23 +2019,41 @@ class ProxyServer:
 
     async def _prepare_local_setting(
         self, delivery: TwinDelivery, setting: TwinSetting, box_writer: asyncio.StreamWriter,
-        session_id: str | None, offline: bool, recovery_token: int | None, admitted: TwinSetting | None,
+        session_id: str | None, readback: _PollReadback, hooks: _PollWriteHooks | None,
     ) -> bytes:
         """Make the one-shot claim durable before the SA write can reach the BOX."""
-        frame = delivery.build_local_frame(setting, session_id)
         epoch = self.mode_manager.cloud_epoch
-        claim = await self._claim_archive_refresh(setting, recovery_token, admitted)
+        guard = hooks.guard if hooks is not None else None
+        claim = None
         try:
-            if claim is not None and not self._archive_poll_can_send(delivery, box_writer, setting.device_id, epoch):
+            frame = delivery.build_local_frame(setting, session_id)
+            claim = await self._claim_archive_refresh(setting, readback.recovery_token, readback.admitted)
+            self._check_poll_wire_guard(guard)
+            if claim is not None and not self._online_poll_can_send(delivery, box_writer, setting.device_id, epoch):
                 raise ValueError("Poll slot invalidated while preparing archive recovery SA")
-            delivery.bind_local_wire(setting, frame, session_id=session_id, retain_receipt=offline)
+            delivery.bind_local_wire(
+                setting, frame, session_id=session_id, retain_receipt=readback.offline or guard is not None,
+            )
         except ValueError:
-            if claim is not None:
-                await self._restore_archive_refresh(setting.device_id, claim)
+            await self._undo_pre_wire_setting(delivery, setting, session_id, guard is not None, claim)
             raise
         return frame
 
-    def _archive_poll_can_send(
+    async def _undo_pre_wire_setting(
+        self, delivery: TwinDelivery, setting: TwinSetting, session_id: str | None,
+        guarded: bool, claimed_token: int | None,
+    ) -> None:
+        if guarded:
+            delivery.release_unsent_selection(setting, session_id)
+        if claimed_token is not None:
+            await self._restore_archive_refresh(setting.device_id, claimed_token)
+
+    @staticmethod
+    def _check_poll_wire_guard(guard: Callable[[], bool] | None) -> None:
+        if guard is not None and not guard():
+            raise ValueError("BOX and Cloud streams changed before combined poll dispatch")
+
+    def _online_poll_can_send(
         self, delivery: TwinDelivery, box_writer: asyncio.StreamWriter, device_id: str, epoch: int,
     ) -> bool:
         return (not box_writer.is_closing() and not self.mode_manager.is_offline()
