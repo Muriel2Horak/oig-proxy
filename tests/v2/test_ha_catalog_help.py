@@ -163,6 +163,12 @@ def test_native_dashboard_displays_help_state_intent_status_without_controlling_
         assert requested != confirmed
         assert requested in rendered
         assert confirmed in rendered
+        assert exchange["reason"] in rendered
+        assert "nack" in rendered.lower()
+    else:
+        assert str(exchange["requested"]) in rendered
+        assert str(exchange["confirmed"]) in rendered
+        assert "ack" in rendered.lower()
 
 
 def test_native_dashboard_does_not_label_an_unrelated_last_result_as_mode():
