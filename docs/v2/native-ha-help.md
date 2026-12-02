@@ -1,5 +1,8 @@
 # Nápověda pro nativní Home Assistant
 
+Další informace: [lokální ovládání](local-control.md) a
+[režimy proxy](proxy_modes.md).
+
 OIG Proxy publikuje entity přes MQTT discovery. Jejich nativní názvy,
 jednotky, povolené hodnoty a účel jsou součástí discovery; konfigurace
 nepoužívá nepodporované pole `description`. Číselné rozsahy, možnosti select
