@@ -62,11 +62,14 @@ po změně (obvyklá perioda 5 a 10 minut) a minutu rezervy na doručení.
 Čerstvá ověřená hodnota z `tbl_actual` může čekání ukončit dřív.
 Pro nepravidelné tabulky, včetně režimu a nabíjecího limitu, čeká 60 sekund.
 U `tbl_boiler_prms` může požádat o tabulku hned na dalším vhodném dotazu.
-Pokud očekávaná hodnota nepřišla, jedno `SA` pokryje všechny změny,
-které už v okamžiku odeslání čekají na ověření. Od odeslání má každá
-tabulka 120 sekund na doručení.
-Automatické `SA` může použít i stejné otevřené spojení po změně potvrzené
-událostí boxu.
+Pokud očekávaná hodnota nepřišla, jedno vyžádání parametrů (`SA`) pokryje
+všechny změny, které při odeslání čekají na ověření. Na tabulku proxy čeká
+120 sekund od odeslání. Pokud hodnota stále chybí, vyžádání zopakuje
+nejvýš jednou na dalším vhodném dotazu, i na stejném TCP spojení.
+Čerstvá tabulka s očekávanou hodnotou čekání ukončí. Pokud chybí i po
+dalších 120 sekundách od odeslání druhého dotazu, proxy do protokolu
+zapíše `Parameter readback timeout`. Potvrzený příkaz kvůli chybějící
+tabulce znovu neposílá.
 Chybějící potvrzení příkazu řeší samostatně. Po 30 sekundách bez ACK
 nebo jednoznačné události změny zkusí běžný zápis nejvýš jednou znovu na
 vhodném dotazu boxu. K zápisu může použít `IsNewSet`, `IsNewFW` i

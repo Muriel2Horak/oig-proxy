@@ -56,10 +56,15 @@ class _ExpectedField:
     due: float | None
     confirmed: bool = False
     response_deadline: float | None = None
+    sent_attempts: int = 0
+
+    @property
+    def awaiting_readback(self) -> bool:
+        return self.response_deadline is not None or (self.sent_attempts > 0 and self.due is not None)
 
 
 class ParameterReadbackRefresh:
-    """Request one full readback after a native change or a matched BOX acknowledgment."""
+    """Request a full readback after a change, with one retry for missing values."""
 
     def __init__(
         self, *, clock: Callable[[], float] = time.monotonic,
@@ -181,9 +186,9 @@ class ParameterReadbackRefresh:
         seen = self._latest_readback(identity)
         if (expected is not None and seen is not None and seen[0] >= expected.changed_at
                 and same_setting_value(expected.value, seen[1])):
+            self._report_outcome(*identity, expected, "confirmed")
             expected.due = None
             expected.confirmed = True
-            self._report_outcome(*identity, expected, "confirmed")
 
     def _schedule_readback(self, table: str, stamp: float) -> float:
         now = self._clock()
@@ -259,6 +264,7 @@ class ParameterReadbackRefresh:
             if expected.due is not None:
                 expected.due = None
                 expected.response_deadline = deadline
+                expected.sent_attempts += 1
                 claimed = True
         return claimed
 
@@ -278,15 +284,22 @@ class ParameterReadbackRefresh:
         return None
 
     def poll_timeouts(self) -> None:
-        """Report unresolved SA readbacks even while the BOX sends no data."""
+        """Rearm the first missing readback and report the exhausted second attempt."""
         now = self._clock()
         for (table, key), expected in self._expected.items():
             if expected.response_deadline is not None and expected.response_deadline <= now:
-                self._report_outcome(table, key, expected, "timeout")
+                self._expire_response(table, key, expected, now)
+
+    def _expire_response(self, table: str, key: str, expected: _ExpectedField, now: float) -> None:
+        if expected.sent_attempts == 1:
+            expected.response_deadline = None
+            expected.due = now
+        else:
+            self._report_outcome(table, key, expected, "timeout")
 
     @staticmethod
     def _report_outcome(table: str, key: str, expected: _ExpectedField, outcome: str) -> None:
-        if expected.response_deadline is None:
+        if not expected.awaiting_readback:
             return
         expected.response_deadline = None
         _LOGGER.log(

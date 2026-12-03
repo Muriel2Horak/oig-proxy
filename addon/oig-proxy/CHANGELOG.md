@@ -1,5 +1,20 @@
 <!-- markdownlint-disable MD025 -->
 
+# 2.2.0-rc.15
+
+> **Experimentální lokální ovládání OIG Boxu.** Nastavení měníte na vlastní
+> odpovědnost. Před aktualizací si zazálohujte doplněk a změny nejdřív
+> ověřte ručně na svém boxu.
+
+- **Synchronizace po změně.** Když box změnu potvrdí, ale do 120 sekund
+  od vyžádání parametrů nedodá očekávanou hodnotu, proxy vyžádání jednou
+  zopakuje. Může k tomu využít další vhodný dotaz na stejném spojení.
+- **Potvrzený režim.** Proxy kvůli chybějící tabulce potvrzený příkaz
+  k přepnutí režimu neposílá znovu. Čerstvou tabulku s novou hodnotou
+  předá do OIG Cloudu po běžné cestě.
+
+[Místní ovládání v Home Assistantu](https://github.com/Muriel2Horak/oig-proxy/blob/2.2.0-rc.15/docs/v2/local-control.md)
+
 # 2.2.0-rc.14
 
 > **Experimentální lokální ovládání OIG Boxu.** Nastavení měníte na vlastní
