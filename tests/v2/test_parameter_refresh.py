@@ -97,7 +97,7 @@ def test_matched_ack_observes_correct_native_parameter_before_one_sa(values, off
     assert not readback.is_due()
     boundary.now += 1
     assert send_if_due(readback, lambda: boundary.request("matched ACK")) is expects_sa
-    boundary.now += 200
+    boundary.now += 119
     assert not readback.is_due()
     assert len(boundary.requests) == int(expects_sa)
 
@@ -113,7 +113,7 @@ def test_ack_and_later_events_share_one_deadline_and_exclude_command_only_fields
     readback.note_ack("tbl_box_prms", "SA", 1, box_time=(1, START + 60))
     readback.note_ack("tbl_box_prms", "RQRESET", 1, box_time=(1, START + 61))
     readback.observe(hg("II", 100), box_time=(1, START + 100))
-    boundary.now += 200
+    boundary.now += 119
     assert not readback.is_due()
 
 
@@ -124,8 +124,10 @@ def test_a_later_acknowledged_write_can_rearm_a_timed_out_readback():
     boundary.now += 60
     assert send_if_due(readback, lambda: boundary.request("first write"))
     boundary.now += 120
+    assert send_if_due(readback, lambda: boundary.request("retry first write"))
+    boundary.now += 120
     assert not readback.is_due()
-    readback.note_ack("tbl_box_prms", "MODE", 1, box_time=(1, START + 180))
+    readback.note_ack("tbl_box_prms", "MODE", 1, box_time=(1, START + 300))
     boundary.now += 60
     assert send_if_due(readback, lambda: boundary.request("new write"))
 
@@ -268,7 +270,7 @@ def test_same_target_rearms_after_fresh_contradictory_table():
     assert send_if_due(readback, lambda: boundary.request("mode"))
 
 
-def test_response_timeout_starts_when_sa_is_sent_and_reports_once(caplog):
+def test_each_response_timeout_starts_when_sa_is_sent_and_only_final_timeout_is_reported(caplog):
     caplog.set_level("INFO", logger="parameter_refresh")
     boundary = Boundary()
     readback = readback_for(boundary)
@@ -282,18 +284,30 @@ def test_response_timeout_starts_when_sa_is_sent_and_reports_once(caplog):
     assert not readback_outcomes(caplog)
     boundary.now += 1
     readback.poll_timeouts()
+    assert readback.is_due()
+    assert not readback_outcomes(caplog)
+    boundary.now += 300
+    assert readback.is_due()
+    assert not readback_outcomes(caplog)
+    assert send_if_due(readback, lambda: boundary.request("readback retry"))
+    boundary.now += 119
+    assert not readback.is_due()
+    assert not readback_outcomes(caplog)
+    boundary.now += 1
+    readback.poll_timeouts()
     assert not readback.is_due()
     assert readback_outcomes(caplog) == [("tbl_box_prms", "MODE", "timeout")]
 
-    readback.observe(native("tbl_box_prms", 200, MODE="1"))
-    readback.observe(hg("II", 200))
+    readback.observe(native("tbl_box_prms", 620, MODE="1"))
+    readback.observe(hg("II", 620))
     boundary.now += 60
     assert not readback.is_due()
     assert readback_outcomes(caplog) == [("tbl_box_prms", "MODE", "timeout")]
-    assert len(boundary.requests) == 1
+    assert len(boundary.requests) == 2
 
 
-def test_mode_table_at_observed_100_second_sa_latency_does_not_time_out(caplog):
+@pytest.mark.parametrize(("delay", "retry_due"), [(100, False), (121, True)])
+def test_fresh_mode_table_confirms_during_first_window_or_cancels_unsent_retry(caplog, delay, retry_due):
     caplog.set_level("INFO", logger="parameter_refresh")
     boundary = Boundary()
     readback = readback_for(boundary)
@@ -301,19 +315,22 @@ def test_mode_table_at_observed_100_second_sa_latency_does_not_time_out(caplog):
     boundary.now += 60
     assert send_if_due(readback, lambda: boundary.request("mode"))
 
-    boundary.now += 100
-    readback.observe(native("tbl_box_prms", 90, MODE="1"))
+    boundary.now += delay
+    readback.observe(native("tbl_box_prms", 59 + delay, MODE="0"))
+    assert readback.is_due() is retry_due
+    readback.observe(native("tbl_box_prms", 60 + delay, MODE="1"))
     boundary.now += 20
     readback.poll_timeouts()
     assert readback_outcomes(caplog) == [("tbl_box_prms", "MODE", "confirmed")]
     assert not readback.is_due()
+    assert len(boundary.requests) == 1
 
 
 def test_batch_records_matching_and_missing_fields_independently(caplog):
     caplog.set_level("INFO", logger="parameter_refresh")
     boundary = Boundary()
     readback = readback_for(boundary)
-    readback.observe(hg("II"))
+    readback.observe(hg("II"), box_time=(1, START))
     readback.observe(native("tbl_events", 0, Type="Setting",
                             Content="Remotely : tbl_invertor_prm1 / AAC_MAX_CHRG: [50.0]->[100.0]"))
     boundary.now += 60
@@ -328,12 +345,18 @@ def test_batch_records_matching_and_missing_fields_independently(caplog):
     assert readback_outcomes(caplog) == [("tbl_box_prms", "MODE", "confirmed")]
 
     boundary.now += 90
+    assert send_if_due(readback, lambda: boundary.request("missing current"))
+    assert readback.response_deadline_for("tbl_box_prms", "MODE", 1, box_epoch=1) is None
+    assert readback.response_deadline_for(
+        "tbl_invertor_prm1", "AAC_MAX_CHRG", 100, box_epoch=1,
+    ) == START + 300
+    boundary.now += 120
     assert not readback.is_due()
     assert readback_outcomes(caplog) == [
         ("tbl_box_prms", "MODE", "confirmed"),
         ("tbl_invertor_prm1", "AAC_MAX_CHRG", "timeout"),
     ]
-    assert len(boundary.requests) == 1
+    assert len(boundary.requests) == 2
 
 
 def test_mode_a_b_a_starts_a_new_wait_and_cannot_reuse_an_older_table(caplog):
@@ -404,6 +427,12 @@ def test_any_sent_sa_batches_early_fields_and_blocks_another_while_response_is_p
     assert readback.response_deadline_for("tbl_batt_prms", "LIMIT", 2, box_epoch=1) == START + 130
     assert readback.response_deadline_for("tbl_boiler_prms", "HEAT", 1, box_epoch=1) == START + 170
     boundary.now = START + 170
+    assert not readback.has_active_batch()
+    assert readback.is_due()
+    assert readback.mark_sent()
+    assert readback.response_deadline_for("tbl_batt_prms", "LIMIT", 2, box_epoch=1) == START + 290
+    assert readback.response_deadline_for("tbl_boiler_prms", "HEAT", 1, box_epoch=1) == START + 290
+    boundary.now = START + 290
     assert not readback.has_active_batch()
     assert not readback.is_due()
     assert not readback.mark_sent()

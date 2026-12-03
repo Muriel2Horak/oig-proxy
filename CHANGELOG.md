@@ -2,6 +2,15 @@
 
 <!-- markdownlint-disable MD024 -->
 
+## [2.2.0-rc.15] - Unreleased
+
+Když box potvrdí změnu nastavení a očekávaná hodnota chybí i 120 sekund
+po vyžádání parametrů, proxy může parametry vyžádat ještě jednou na
+stávajícím spojení. Potvrzený zápis se kvůli chybějící tabulce neopakuje.
+Lokální ovládání zůstává experimentální.
+
+[Poznámky k verzi pro uživatele Home Assistantu](addon/oig-proxy/CHANGELOG.md)
+
 ## [2.2.0-rc.14] - Unreleased
 
 Lokální zápisy podporují i boxy, které posílají dotaz `IsNew` a měření
