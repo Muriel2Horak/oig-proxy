@@ -1,4 +1,4 @@
-"""Connection-local state for a combined BOX measurement and control poll."""
+"""Connection-local state for isolated control polls."""
 
 from __future__ import annotations
 
@@ -9,6 +9,22 @@ from protocol.frame import build_frame
 
 
 PLAIN_CLOUD_END = build_frame("<Result>END</Result>").encode().rstrip(b"\r\n")
+_TERMINAL_REPLY = PLAIN_CLOUD_END + b"\r\n"
+
+
+@dataclass
+class SessionRenewal:
+    """Observe a standalone Cloud terminal reply without withholding its bytes."""
+
+    reader: asyncio.StreamReader
+    response: bytes = b""
+
+    def observe_reply(self, data: bytes) -> bool | None:
+        response = self.response + data
+        if not _TERMINAL_REPLY.startswith(response):
+            return None
+        self.response = response
+        return response == _TERMINAL_REPLY
 
 
 @dataclass

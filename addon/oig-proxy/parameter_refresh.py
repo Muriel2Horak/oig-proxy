@@ -138,9 +138,13 @@ class ParameterReadbackRefresh:
     def _observe_event(self, event_type: str, content: str, stamp: float) -> None:
         if event_type == "Factory" and _FMT_OFF_EVENT.match(content):
             self._note_fmt_off(stamp)
-        elif (change := parse_parameter_change(event_type, content)) is not None:
-            table, key, value = change
-            self._note_change((table, key), value, stamp)
+            return
+        match parse_parameter_change(event_type, content):
+            case ("tbl_batt_prms", "BAT_CI", _) if event_type == "Change":
+                # The BOX reports its current battery limit as input feedback.
+                return
+            case (str() as table, str() as key, value):
+                self._note_change((table, key), value, stamp)
 
     def _note_fmt_off(self, stamp: float) -> None:
         """Retire an earlier ON expectation when the BOX reports its own end of formatting."""

@@ -1471,6 +1471,77 @@ async def test_timeout_after_disconnect_keeps_retry_without_restoring_closed_ses
 
 
 @pytest.mark.asyncio
+async def test_two_wired_timeouts_only_renew_for_distinct_pending_work(monkeypatch):
+    queue = TwinQueue()
+    outcomes = []
+    delivery = _qualified_delivery(queue, on_result=outcomes.append)
+    clocks = SimpleNamespace(monotonic=time.monotonic(), wire=int(time.time()) - 40)
+    monkeypatch.setattr(delivery_module, "time", SimpleNamespace(
+        time=time.time, monotonic=lambda: clocks.monotonic,
+    ))
+    monkeypatch.setattr(delivery, "_allocate_id_set", lambda _state, _now: clocks.wire)
+    queue.enqueue("tbl_box_prms", "MODE", 3, device_id="12345")
+    first, = await delivery.deliver_pending("12345", "open", online_poll=b"first")
+    _bind(delivery, first, "open")
+    delivery.record_injected_box(first, "12345", "open")
+
+    clocks.monotonic += 30
+    delivery.poll_timeouts()
+    assert not delivery.can_renew_local_session("12345", "open")
+    clocks.wire += 30
+    retry, = await delivery.deliver_pending("12345", "open", online_poll=b"retry")
+    assert retry.audit_id == first.audit_id
+    _bind(delivery, retry, "open")
+    delivery.record_injected_box(retry, "12345", "open")
+
+    clocks.monotonic += 30
+    delivery.poll_timeouts()
+    assert [event["result"] for event in outcomes] == ["timeout"]
+    assert not delivery.can_renew_local_session("12345", "open")
+    queue.enqueue("tbl_box_prms", "MODE", "3", device_id="12345")
+    assert not delivery.can_renew_local_session("12345", "open")
+    queue.enqueue("tbl_box_prms", "MODE", 99, device_id="12345")
+    assert not delivery.can_renew_local_session("12345", "open")
+    pending = queue.enqueue("tbl_box_prms", "MODE", 0, device_id="12345")
+    assert not delivery.can_renew_local_session("other", "open")
+    assert delivery.can_renew_local_session("12345", "open")
+    assert delivery.local_protocol_reply(_setting_ack_at(), "open") is None
+    assert await delivery.deliver_pending("12345", "open", online_poll=b"next") == []
+    assert queue.get("tbl_box_prms", "MODE", device_id="12345") is pending
+
+    delivery.set_cloud_inflight("open")
+    assert not delivery.can_renew_local_session("12345", "open")
+    delivery.clear_cloud_inflight("open")
+    assert delivery.can_renew_local_session("12345", "open")
+    delivery.clear_session("open")
+    assert not delivery.can_renew_local_session("12345", "open")
+    chosen, = await delivery.deliver_pending("12345", "replacement", online_poll=b"next")
+    assert chosen.audit_id == pending.audit_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["SA", "MODE"])
+async def test_terminal_first_send_cannot_renew_session(monkeypatch, target):
+    queue = TwinQueue()
+    outcomes = []
+    delivery = _qualified_delivery(queue, on_result=outcomes.append)
+    timer = time.monotonic()
+    monkeypatch.setattr(delivery_module, "time", SimpleNamespace(time=time.time, monotonic=lambda: timer))
+    queue.enqueue("tbl_box_prms", target, 1, device_id="12345")
+    first, = await delivery.deliver_pending("12345", "open", online_poll=b"first")
+    _bind(delivery, first, "open")
+    delivery.record_injected_box(first, "12345", "open")
+
+    # A new command can replace the selected source while the first attempt is in flight.
+    queue.enqueue("tbl_box_prms", target, 0 if target == "MODE" else 1, device_id="12345", confirm="Retry")
+    timer += 30
+    delivery.poll_timeouts()
+    assert [event["result"] for event in outcomes] == ["timeout"]
+    assert delivery.has_pending("12345")
+    assert not delivery.can_renew_local_session("12345", "open")
+
+
+@pytest.mark.asyncio
 async def test_timed_out_socket_cannot_send_a_replacement_intent(monkeypatch):
     queue = TwinQueue()
     delivery = _qualified_delivery(queue)

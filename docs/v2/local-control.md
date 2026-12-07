@@ -76,6 +76,12 @@ vhodném dotazu boxu. K zápisu může použít `IsNewSet`, `IsNewFW` i
 `IsNewWeather`. Pokud proxy čekající požadavek při dotazu přeskočí, důvod
 najdete v protokolu add-onu pod `Setting poll skipped`.
 
+Pokud vyprší i druhý pokus o místní zápis a čeká další platný příkaz, může
+proxy po dokončené výměně s cloudem zablokované spojení ukončit. Box se
+může připojit znovu a proxy zpracuje čekající příkaz v novém spojení.
+S povoleným místním dotazováním `local_getactual_enabled` proxy počká, až
+box otevře nové spojení sám.
+
 ## Změna režimu
 
 1. V registru **Nastavení → Zařízení a služby → Entity** vyhledejte
@@ -89,8 +95,8 @@ najdete v protokolu add-onu pod `Setting poll skipped`.
 
 ![Lokální MQTT ovladač Režim boxu s rozbalenou nabídkou](images/local-control/mqtt-mode.jpg)
 
-Snímek ukazuje nabídku ověřovaného prototypu. V RC4 jsou v nabídce také Home 5
-a Home 6. Fyzické přepnutí těchto dvou režimů zatím čeká na ověření.
+Nabídka obsahuje také Home 5 a Home 6. Dostupnost ověřte pro svůj box
+a po změně zkontrolujte skutečný režim.
 
 | Hodnota MQTT | 0 | 1 | 2 | 3 | 4 | 5 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -108,8 +114,8 @@ a Home 6. Fyzické přepnutí těchto dvou režimů zatím čeká na ověření.
 
 ![MQTT ovladač maximálního proudu nabíjení z AC v ampérech](images/local-control/mqtt-aac.jpg)
 
-Snímek ukazuje číselné pole prototypu. V RC4 hledejte název
-**Nabíječka - Max. AC proud** nebo ID obsahující `aac_max_chrg`.
+Entitu najdete pod názvem **Nabíječka - Max. AC proud** nebo podle ID
+obsahujícího `aac_max_chrg`.
 
 ## Přetoky do sítě
 
@@ -232,7 +238,7 @@ s payloadem `"100"` a stejnými hodnotami `qos` a `retain`.
   `ack` s `protocol_ack` potvrzuje přijetí rámce. Použitou hodnotu ověřte
   v odpovídajícím senzoru podle zprávy boxu. Poslední výsledek může patřit
   jinému příkazu, proto porovnejte také tabulku, parametr, hodnotu a čas.
-- Od RC5 aktualizuje událost boxu `HG … Start` senzor režimu i jeho ovladač
+- Událost boxu `HG … Start` aktualizuje senzor režimu i jeho ovladač
   `_cfg` hned po přijetí. Platí pro Home 1, Home 2, Home 3 a Home UPS.
   Starší tabulka parametrů novější potvrzený režim nepřepíše.
 - Při `nack`, `timeout` nebo `dropped` ověřte výsledek, čas a stav boxu.

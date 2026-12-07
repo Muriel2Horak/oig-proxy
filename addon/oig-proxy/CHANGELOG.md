@@ -1,5 +1,30 @@
 <!-- markdownlint-disable MD025 -->
 
+# 2.2.0
+
+> **Experimentální lokální ovládání OIG Boxu.** Nastavení měníte na vlastní
+> odpovědnost. Před aktualizací si zazálohujte doplněk. Každou novou změnu
+> ověřte ručně na svém boxu, než na ni navážete automatizaci.
+
+- **Místní ovládání v Home Assistantu.** Na podporovaných boxech můžete
+  měnit režim a povolené parametry nabíjení, přetoků a fázových korekcí.
+  Pro zápis musíte povolit lokální řízení a proxy musí ověřit profil boxu.
+- **Synchronizace po změně.** Když očekávaná hodnota chybí, proxy si
+  vyžádá parametry. Pokud tabulka nepřijde ani do 120 sekund, vyžádání
+  jednou zopakuje. Může k tomu využít stejné spojení. Provozní změna
+  měřeného limitu baterie `BAT_CI` sama dotaz nevyvolá.
+- **Čekající místní příkazy.** Když oba pokusy o předchozí zápis vyprší,
+  může proxy po dokončené výměně s cloudem uvolnit zablokované spojení.
+  Nový platný příkaz počká na další spojení boxu.
+- **Návrat cloudu.** Hybridní režim předává nová měření i během doposílání
+  historie. Při obnově vynechává měření starší než tři hodiny a ukončí
+  dávku, pokud cloud odmítne tři různé položky v řadě.
+- **Diagnostika.** Stav ověření zápisů, aktivní varování a nedávné
+  záznamy najdete v zařízení **Diagnostika OIG**.
+
+[Místní ovládání v Home Assistantu](https://github.com/Muriel2Horak/oig-proxy/blob/2.2.0/docs/v2/local-control.md) ·
+[Hybridní režim a historie](https://github.com/Muriel2Horak/oig-proxy/blob/2.2.0/docs/v2/proxy_modes.md)
+
 # 2.2.0-rc.15
 
 > **Experimentální lokální ovládání OIG Boxu.** Nastavení měníte na vlastní

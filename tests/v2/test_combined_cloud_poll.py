@@ -5,13 +5,16 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from protocol.frame import build_frame
+from protocol.frames import build_getactual_frame
 from protocol.ver_profile import native_frame_fields
-from tests.v2.test_integration import FIRMWARE, MODEL, TEST_BOX, _live_box, _qualified_transport
+from tests.v2.test_integration import FIRMWARE, MODEL, POLL, TEST_BOX, _live_box, _qualified_transport
 from tests.v2.test_wire_profile_qualification import native
+from twin import delivery as delivery_module
 
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.enable_socket]
@@ -70,6 +73,10 @@ async def _wire_pair(make_config, *, receipt_timeout=60.0):
                         await cloud[1].wait_closed()
             finally:
                 await proxy.stop()
+                while not connections.empty():
+                    _, additional_cloud = connections.get_nowait()
+                    additional_cloud.close()
+                    await additional_cloud.wait_closed()
 
 
 async def _write(writer, data):
@@ -253,3 +260,89 @@ async def test_nonexclusive_combined_poll_replies_preserve_pending_setting(make_
         expected_cloud = ("tbl_batt_prms", "BAT_MIN") if reply_kind == "setting" else None
         assert delivery.inflight() == expected_cloud
         assert queue.get_pending(device_id=TEST_BOX, unsent_only=True) == [pending]
+
+
+@pytest.mark.parametrize("split", [False, True])
+async def test_quarantined_session_finishes_clean_poll_before_renewal(make_config, monkeypatch, split):
+    async with _wire_pair(make_config) as (box, cloud, delivery, _, _):
+        monkeypatch.setattr(delivery, "can_renew_local_session", lambda *_: True, raising=False)
+        await _write(box[1], POLL)
+        await _read_exactly(cloud[0], POLL)
+        if split:
+            await _write(cloud[1], _END[:-1])
+            await _read_exactly(box[0], _END[:-1])
+            await _write(cloud[1], _END[-1:])
+            await _read_exactly(box[0], _END[-1:])
+        else:
+            await _write(cloud[1], _END)
+            await _read_exactly(box[0], _END)
+        assert await asyncio.wait_for(box[0].read(), 0.5) == b""
+        assert await asyncio.wait_for(cloud[0].read(), 0.5) == b""
+
+
+@pytest.mark.parametrize("reason", [
+    "other_pending_frame", "combined_reply", "empty_queue", "local_getactual", "new_box_frame", "invalid_end",
+])
+async def test_quarantined_session_preserves_unsettled_exchange(make_config, monkeypatch, reason):
+    def config(**options):
+        return make_config(local_getactual_enabled=reason == "local_getactual", **options)
+
+    async with _wire_pair(config) as (box, cloud, delivery, _, clock):
+        eligible = True
+        monkeypatch.setattr(delivery, "can_renew_local_session", lambda *_: eligible, raising=False)
+        if reason == "local_getactual":
+            await _read_exactly(box[0], build_getactual_frame())
+        if reason == "other_pending_frame":
+            table = _later_table(clock)
+            await _write(box[1], table)
+            await _read_exactly(cloud[0], table)
+        await _write(box[1], POLL)
+        await _read_exactly(cloud[0], POLL)
+        if reason == "new_box_frame":
+            later = _later_table(clock)
+            await _write(box[1], later)
+            await _read_exactly(cloud[0], later)
+        eligible = reason != "empty_queue"
+        response = {
+            "combined_reply": _END + _WEATHER,
+            "invalid_end": _END.replace(b"34500", b"34501"),
+        }.get(reason, _END)
+        await _write(cloud[1], response)
+        await _read_exactly(box[0], response)
+        table = _later_table(clock)
+        await _write(box[1], table)
+        await _read_exactly(cloud[0], table)
+
+
+async def test_two_terminal_attempts_leave_new_command_for_a_fresh_socket(make_config, monkeypatch):
+    async with _wire_pair(make_config, receipt_timeout=30.0) as (box, cloud, delivery, queue, _):
+        clocks = SimpleNamespace(monotonic=time.monotonic(), wire=int(time.time()) - 9)
+        monkeypatch.setattr(delivery_module, "time", SimpleNamespace(
+            time=time.time, monotonic=lambda: clocks.monotonic,
+        ))
+        monkeypatch.setattr(delivery, "_allocate_id_set", lambda _state, _epoch: clocks.wire)
+        _queue_mode(queue)
+        for marker in (0, 1):
+            poll = native(f"<Result>IsNewSet</Result><ID_Device>{TEST_BOX}</ID_Device><Lat>{marker}</Lat>", MODEL)
+            await _write(box[1], poll)
+            old_wire = await asyncio.wait_for(box[0].readuntil(b"</Frame>\r\n"), 2)
+            assert native_frame_fields(old_wire)["NewValue"] == "3"
+            clocks.monotonic += 30
+            clocks.wire += 3
+            delivery.poll_timeouts()
+        assert queue.size() == 0
+
+        pending = queue.enqueue("tbl_box_prms", "MODE", 0, device_id=TEST_BOX, require_profile=True)
+        assert pending is not None
+        await _write(box[1], POLL)
+        await _read_exactly(cloud[0], POLL)
+        await _write(cloud[1], _END)
+        await _read_exactly(box[0], _END)
+        assert await asyncio.wait_for(box[0].read(), 0.5) == b""
+        assert queue.get_pending(device_id=TEST_BOX, unsent_only=True) == [pending]
+
+        port = box[1].get_extra_info("peername")[1]
+        async with _live_box(port) as fresh:
+            await _write(fresh[1], POLL)
+            new_wire = await asyncio.wait_for(fresh[0].readuntil(b"</Frame>\r\n"), 2)
+            assert native_frame_fields(new_wire)["NewValue"] == "0"
