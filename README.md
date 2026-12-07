@@ -27,7 +27,7 @@ spojení boxu. `offline` zpracovává komunikaci boxu lokálně. Stav `online`
 v diagnostice vyjadřuje čerstvá data boxu. Zvolený režim proxy najdete
 v `configured_mode` a skutečné připojení ke cloudu v protokolu.
 
-## Experimentální lokální ovládání
+## Lokální ovládání
 
 > [!WARNING]
 > **Parametry měníte na vlastní odpovědnost.** Ovládání je ve výchozím
@@ -40,8 +40,10 @@ Přijetí příkazu a potvrzený stav boxu ověřujte zvlášť. Stropy proudu a
 přetoků určují, jaké požadavky proxy přijme. Nastavení stropu v aplikaci
 nemění hodnotu uloženou v boxu.
 
-[Návod se snímky z Home Assistantu a příklady automatizací](docs/v2/local-control.md)
-popisuje přepnutí režimů, nabíjení Home UPS, přetoky a fázové korekce.
+[Návod se snímky z Home Assistantu](docs/v2/local-control.md) ukazuje zapnutí
+ovládání, práci s entitami a kontrolu potvrzení.
+[Scénáře a automatizace](docs/v2/local-control-scenarios.md) obsahují příklady
+pro baterii, přetoky, režimy Home, aktualizaci dat a bojler.
 
 ## Dokumentace
 

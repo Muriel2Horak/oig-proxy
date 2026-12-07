@@ -1,10 +1,12 @@
 # Lokální ovládání OIG Boxu v Home Assistantu
 
 > [!WARNING]
-> **Experimentální lokální ovládání.**
 > Zápisy mění režim boxu, nabíjení baterie a dodávku do sítě.
 > Nastavení měníte na vlastní odpovědnost. Před zapojením automatizace ověřte
 > ruční příkaz, potvrzenou hodnotu a skutečné chování na své instalaci.
+
+[Scénáře a automatizace](local-control-scenarios.md) ukazují, jak příkazy
+použít pro konkrétní situace od držení baterie po ruční ovládání bojleru.
 
 ## Povolení v OIG Proxy
 
@@ -53,6 +55,7 @@ pro čtení a vedle něj ovladač s příponou `_cfg`. Oba používají stav hl�
 boxem. Požadavek odešlete ovladačem. Senzor se změní po novém potvrzení.
 V HA mohou mít obě entity stejný název. Rozlište je podle typu a ID.
 Vlastní názvy v registru nebo na panelu se mohou lišit od ukázek.
+U minima baterie a bojleru čtěte potvrzený stav přímo z ovladače `_cfg`.
 Pokud po snížení stropu nebo vypnutí zápisů zůstane na panelu starší
 ovladač, platí omezení z nastavení proxy.
 
@@ -95,8 +98,9 @@ box otevře nové spojení sám.
 
 ![Lokální MQTT ovladač Režim boxu s rozbalenou nabídkou](images/local-control/mqtt-mode.jpg)
 
-Nabídka obsahuje také Home 5 a Home 6. Dostupnost ověřte pro svůj box
-a po změně zkontrolujte skutečný režim.
+Nabídka obsahuje také Home 5 a Home 6. Jejich dostupnost a chování ověřte
+pro svůj model a firmware.
+[Nastavení intervalu Home 6](local-control-scenarios.md#home-5-a-home-6)
 
 | Hodnota MQTT | 0 | 1 | 2 | 3 | 4 | 5 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -164,71 +168,9 @@ ověřte obnovenou hodnotu v senzoru a zkontrolujte měření toku do sítě.
 
 ## Automatizace Home UPS a AAC
 
-V HA vytvořte skript a nahraďte ukázková ID skutečnými ID svého boxu z registru
-MQTT entit. `100` je proud z fyzické zkoušky jedné instalace. Použijte hodnotu
-v povoleném rozsahu svého boxu. Skript nastaví cílový stav a přeskočí krok,
-pokud příslušný senzor již ukazuje cílovou hodnotu. Po přechodu do Home UPS
-ověřte také skutečný proud baterie. Pokud potřebujete znovu poslat stejnou
-hodnotu, potvrzení tohoto nového příkazu ověřujte zvlášť podle výsledku a
-nové zprávy boxu.
-
-```yaml
-alias: OIG - Home UPS a 100 A
-mode: single
-sequence:
-  - condition: state
-    entity_id: binary_sensor.oig_local_oig_proxy_proxy_status_control_ver_ready
-    state: "on"
-  - if:
-      - condition: not
-        conditions:
-          - condition: state
-            entity_id: sensor.oig_local_1234567890_tbl_box_prms_mode
-            state: "Home UPS"
-    then:
-      - action: select.select_option
-        target:
-          entity_id: select.oig_local_1234567890_tbl_box_prms_mode_cfg
-        data:
-          option: "Home UPS"
-      - wait_template: >
-          {{ is_state('sensor.oig_local_1234567890_tbl_box_prms_mode',
-                      'Home UPS') }}
-        timeout: "00:05:00"
-        continue_on_timeout: false
-  - if:
-      - condition: template
-        value_template: >
-          {{ states('sensor.oig_local_1234567890_tbl_invertor_prm1_aac_max_chrg')
-             | float(-1) != 100 }}
-    then:
-      - action: number.set_value
-        target:
-          entity_id: number.oig_local_1234567890_tbl_invertor_prm1_aac_max_chrg_cfg
-        data:
-          value: 100
-      - wait_template: >
-          {{ states('sensor.oig_local_1234567890_tbl_invertor_prm1_aac_max_chrg')
-             | float(-1) == 100 }}
-        timeout: "00:02:00"
-        continue_on_timeout: false
-```
-
-Pro přímý zápis použijte akci `mqtt.publish`. Nahraďte ukázkové ID v topicu
-skutečným ID boxu. Ukázka požádá o Home UPS.
-
-```yaml
-action: mqtt.publish
-data:
-  topic: oig_local/1234567890/set/tbl_box_prms/MODE
-  payload: "3"
-  qos: 0
-  retain: false
-```
-
-Po potvrzení Home UPS pošlete proud jako samostatný příkaz na
-`oig_local/1234567890/set/tbl_invertor_prm1/AAC_MAX_CHRG`
-s payloadem `"100"` a stejnými hodnotami `qos` a `retain`.
+[Příklad pro Home UPS a zvýšení nabíjecího proudu](local-control-scenarios.md#zvýšit-proud-nabíjení-ze-sítě)
+čeká na potvrzený režim a potom odešle proud. Na stejné stránce najdete
+další automatizace i přímé příkazy MQTT.
 
 ## Potvrzení a diagnostika
 

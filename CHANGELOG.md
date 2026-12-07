@@ -13,7 +13,9 @@ Po vyčerpání pokusů o místní zápis může proxy bezpečně ukončit zablo
 spojení, pokud čeká další platný příkaz. Provozní změna měřeného limitu
 baterie `BAT_CI` už sama nevyvolá vyžádání parametrů.
 
-Lokální ovládání zůstává experimentální. [Poznámky k verzi pro uživatele Home Assistantu](addon/oig-proxy/CHANGELOG.md)
+Lokální ovládání je součástí 2.2.0. Dostupné příkazy závisejí na výbavě boxu
+a ověření zápisů. [Návod pro HA](docs/v2/local-control.md) ·
+[Scénáře a automatizace](docs/v2/local-control-scenarios.md)
 
 ## [2.2.0-rc.15] - Unreleased
 

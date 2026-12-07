@@ -2,12 +2,12 @@
 
 # 2.2.0
 
-> **Experimentální lokální ovládání OIG Boxu.** Nastavení měníte na vlastní
-> odpovědnost. Před aktualizací si zazálohujte doplněk. Každou novou změnu
-> ověřte ručně na svém boxu, než na ni navážete automatizaci.
+> Nastavení boxu měníte na vlastní odpovědnost. Před aktualizací si zazálohujte
+> doplněk. Změnu ověřte ručně na svém boxu, než na ni navážete automatizaci.
 
 - **Místní ovládání v Home Assistantu.** Na podporovaných boxech můžete
-  měnit režim a povolené parametry nabíjení, přetoků a fázových korekcí.
+  měnit režim, minimum baterie, povolené parametry nabíjení a přetoků
+  i ovládat připojený bojler a jeho SSR výstupy.
   Pro zápis musíte povolit lokální řízení a proxy musí ověřit profil boxu.
 - **Synchronizace po změně.** Když očekávaná hodnota chybí, proxy si
   vyžádá parametry. Pokud tabulka nepřijde ani do 120 sekund, vyžádání
@@ -22,8 +22,11 @@
 - **Diagnostika.** Stav ověření zápisů, aktivní varování a nedávné
   záznamy najdete v zařízení **Diagnostika OIG**.
 
+<!-- markdownlint-disable MD013 -->
 [Místní ovládání v Home Assistantu](https://github.com/Muriel2Horak/oig-proxy/blob/2.2.0/docs/v2/local-control.md) ·
+[Scénáře a automatizace](https://github.com/Muriel2Horak/oig-proxy/blob/2.2.0/docs/v2/local-control-scenarios.md) ·
 [Hybridní režim a historie](https://github.com/Muriel2Horak/oig-proxy/blob/2.2.0/docs/v2/proxy_modes.md)
+<!-- markdownlint-enable MD013 -->
 
 # 2.2.0-rc.15
 
