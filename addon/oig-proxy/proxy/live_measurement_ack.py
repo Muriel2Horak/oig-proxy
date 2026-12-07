@@ -21,6 +21,10 @@ class LiveMeasurementAck:
         self._candidate: tuple[str, int, int] | None = None
         self._poll: tuple[str, str] | None = None
 
+    @property
+    def at_reply_boundary(self) -> bool:
+        return self._outstanding == 0
+
     def note_forwarded(
         self, frames: list[bytes], candidate: Callable[[bytes], tuple[str, int, int] | None] | None,
     ) -> None:

@@ -95,13 +95,14 @@ class _SelectedRequest:
     confirm: str
     profile_epoch: int | None
     device_id: str
+    retried: bool
 
     @classmethod
     def capture(cls, source: TwinSetting, value: Any) -> _SelectedRequest:
         """Copy admitted scalar fields independently from the replaceable queue DTO."""
         return cls(source, source.table, source.key, value, source.enqueued_at,
                    source.raw_text, source.audit_id, source.msg_id, source.id_set,
-                   source.confirm, source.profile_epoch, source.device_id)
+                   source.confirm, source.profile_epoch, source.device_id, source.retried)
 
     def as_setting(self) -> TwinSetting:
         """Expose an isolated compatibility DTO without leaking the private snapshot."""
@@ -263,6 +264,7 @@ class TwinDelivery:
         self._used_local_sessions: set[str] = set()
         self._online_sa_sessions: set[str] = set()
         self._online_receipts: dict[str, _OnlineReceipt] = {}
+        self._terminal_local_timeouts: dict[str, _SelectedRequest] = {}
         self._retry_pending: dict[str, _LocalInflight] = {}
         self._event_receipts: dict[str, _LocalInflight] = {}
         self._cloud_generations: dict[tuple[str, str, str], int] = defaultdict(int)
@@ -892,8 +894,50 @@ class TwinDelivery:
         if context.session_id is None or context.session_id not in self._used_local_sessions:
             return
         self._generic_reply_quarantine.add(context.session_id)
+        self._remember_terminal_local_timeout(context.session_id, context)
         if (context.request.table, context.request.key) == _READBACK_SETTING:
             self._remember_readback_slot(context)
+
+    def _remember_terminal_local_timeout(self, session_id: str, context: _LocalInflight) -> None:
+        request = context.request
+        if (context.injected_at is not None and context.online_poll is not None and request.retried
+                and (request.table, request.key) not in _TRIGGER_ONLY_SETTINGS):
+            self._terminal_local_timeouts[session_id] = request
+
+    def can_renew_local_session(self, device_id: str, session_id: str) -> bool:
+        """Check whether new work warrants retiring a socket after an exhausted local retry."""
+        expired = self._terminal_local_timeouts.get(session_id)
+        if (expired is None or expired.device_id != device_id or not self._box_writes_enabled
+                or self._local_inflight is not None or self._cloud_legacy_sessions
+                or self._oldest_cloud_pending(device_id) is not None):
+            return False
+        pending = self._twin_queue.get_pending(device_id=device_id, unsent_only=True)
+        return bool(pending and self._qualified_renewal_request(pending[0], expired))
+
+    def _qualified_renewal_request(self, request: TwinSetting, expired: _SelectedRequest) -> bool:
+        target = request.table, request.key
+        if request.retried or request.audit_id == expired.audit_id:
+            return False
+        status = self.profile_status(request.device_id)
+        if status.profile is None or status.epoch != request.profile_epoch:
+            return False
+        if request.table == "proxy_control" or not is_setting_allowed(*target, power_limits=self._power_limits):
+            return False
+        valid, normalized, _ = validate_setting_value(*target, request.value, power_limits=self._power_limits)
+        same_target_and_value = target == (expired.table, expired.key) and same_setting_value(normalized, expired.value)
+        return (valid and not same_target_and_value and self._renewal_counters_available(request.device_id)
+                and self._twin_queue.is_current(request))
+
+    def _renewal_counters_available(self, device_id: str) -> bool:
+        counters = self._counters.get(device_id, _CounterState())
+        offset = timedelta(seconds=self._profiles.box_clock_offset(device_id))
+        wire_epoch = int((datetime.now(timezone.utc) + offset).timestamp())
+        try:
+            self._allocate_msg_id(counters)
+            self._allocate_id_set(counters, wire_epoch)
+        except ValueError:
+            return False
+        return True
 
     def _reject_local(self, source: TwinSetting, device_id: str,
                       session_id: str | None, reason: str, *, disposition: str = "validation") -> None:
@@ -1716,6 +1760,7 @@ class TwinDelivery:
         self._used_local_sessions.discard(session_id)
         self._online_sa_sessions.discard(session_id)
         self._online_receipts.pop(session_id, None)
+        self._terminal_local_timeouts.pop(session_id, None)
         self._generic_reply_quarantine.discard(session_id)
         self._event_receipts.pop(session_id, None)
         context = self._local_inflight

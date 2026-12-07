@@ -2,6 +2,21 @@
 
 <!-- markdownlint-disable MD024 -->
 
+## [2.2.0] - Unreleased
+
+Hybridní režim po návratu cloudu průběžně předává živá měření a časově
+omezuje doposílání historie. Proxy vyžaduje ověřený profil boxu pro místní
+zápisy. Pokud po potvrzené změně chybí očekávaná hodnota, může jednou
+zopakovat vyžádání parametrů i na stávajícím spojení.
+
+Po vyčerpání pokusů o místní zápis může proxy bezpečně ukončit zablokované
+spojení, pokud čeká další platný příkaz. Provozní změna měřeného limitu
+baterie `BAT_CI` už sama nevyvolá vyžádání parametrů.
+
+Lokální ovládání je součástí 2.2.0. Dostupné příkazy závisejí na výbavě boxu
+a ověření zápisů. [Návod pro HA](docs/v2/local-control.md) ·
+[Scénáře a automatizace](docs/v2/local-control-scenarios.md)
+
 ## [2.2.0-rc.15] - Unreleased
 
 Když box potvrdí změnu nastavení a očekávaná hodnota chybí i 120 sekund

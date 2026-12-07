@@ -42,7 +42,7 @@ try:
     from ..twin.ack_parser import parse_tbl_events_ack
     from ..twin.delivery import TwinDelivery
     from .cloud_backlog import BacklogEntry, CloudBacklog
-    from .combined_poll import PLAIN_CLOUD_END, CombinedPoll
+    from .combined_poll import PLAIN_CLOUD_END, CombinedPoll, SessionRenewal
     from .dns_resolve import DEFAULT_DNS_SERVER, resolve_a_record
     from .history_replay import (
         HISTORY_TABLES, HISTORY_TAGS, history_device, history_reply_issue, is_expired_history, upload_history,
@@ -72,7 +72,7 @@ except ImportError:
     from twin.ack_parser import parse_tbl_events_ack  # type: ignore[no-redef]
     from twin.delivery import TwinDelivery  # type: ignore[no-redef]
     from proxy.cloud_backlog import BacklogEntry, CloudBacklog  # type: ignore[no-redef]
-    from proxy.combined_poll import PLAIN_CLOUD_END, CombinedPoll  # type: ignore[no-redef]
+    from proxy.combined_poll import PLAIN_CLOUD_END, CombinedPoll, SessionRenewal  # type: ignore[no-redef]
     from proxy.dns_resolve import DEFAULT_DNS_SERVER, resolve_a_record  # type: ignore[no-redef]
     from proxy.history_replay import (  # type: ignore[no-redef]
         HISTORY_TABLES, HISTORY_TAGS, history_device, history_reply_issue, is_expired_history, upload_history,
@@ -198,10 +198,12 @@ class _SessionTraffic:
     live_ack: LiveMeasurementAck = field(default_factory=LiveMeasurementAck)
     upstream_started: bool = False
     combined_poll: CombinedPoll | None = None
+    renewal: SessionRenewal | None = None
 
     def note_box_read(self, data: bytes) -> None:
         if data:
             self.box_started = True
+            self.renewal = None
         if self.combined_poll is not None:
             self.combined_poll.interrupt(data)
 
@@ -1128,7 +1130,31 @@ class ProxyServer:
         except OSError:
             # The BOX may have received the Setting. Keep this poll owned and forward its neighbors.
             return True, True
+        self._consider_session_renewal(frame, data, box_reader, flow, replaced)
         return replaced, False
+
+    def _consider_session_renewal(
+        self, frame: bytes, data: bytes, reader: asyncio.StreamReader, flow: _BoxCloudFlow, replaced: bool,
+    ) -> None:
+        traffic = flow.traffic
+        if (replaced or traffic is None or traffic.combined_poll is not None
+                or not traffic.live_ack.at_reply_boundary or b"<Result>IsNewSet</Result>" not in frame
+                or not data.endswith(b"\r\n") or data.rstrip(b"\r\n") != frame.rstrip(b"\r\n")
+                or _buffered_box_bytes(reader) or reader.at_eof()):
+            return
+        delivery = self.twin_delivery
+        session_id = flow.session_id
+        device_id = self._bound_box_device(session_id)
+        if (delivery is not None and session_id is not None and device_id is not None
+                and self._can_renew_session(delivery, device_id, session_id)
+                and delivery.valid_local_poll(frame, device_id)):
+            traffic.renewal = SessionRenewal(reader)
+
+    def _can_renew_session(self, delivery: TwinDelivery, device_id: str, session_id: str) -> bool:
+        return (not self.mode_manager.is_offline() and session_id != self._hybrid_probe
+                and not getattr(self.config, "local_getactual_enabled", False)
+                and session_id not in self._cloud_partial_sessions
+                and delivery.can_renew_local_session(device_id, session_id))
 
     def _offer_combined_poll(
         self, frame: bytes, data: bytes, box_reader: asyncio.StreamReader, flow: _BoxCloudFlow,
@@ -1238,17 +1264,22 @@ class ProxyServer:
     def _note_recovery_measurements(
         self, traffic: _SessionTraffic | None, session_id: str | None, data: bytes, frames: list[bytes],
     ) -> None:
+        if traffic is not None and data.strip(b"\r\n"):
+            candidate = self._recovery_measurement_candidate(session_id, data, frames)
+            traffic.live_ack.note_forwarded(frames or [data], candidate)
+
+    def _recovery_measurement_candidate(
+        self, session_id: str | None, data: bytes, frames: list[bytes],
+    ) -> Callable[[bytes], tuple[str, int, int] | None] | None:
         backlog = self._cloud_backlog
-        if traffic is None or backlog is None or self._request_readback is None:
-            return
+        if backlog is None or self._request_readback is None:
+            return None
         device_id = self._recovery_flow_device(session_id)
         token = backlog.recovery_refresh_token(device_id) if device_id is not None else None
-        candidate = None
         if (device_id is not None and token is not None and len(frames) == 1
                 and data.strip(b"\r\n") == frames[0].rstrip(b"\r\n")):
-            candidate = partial(self._recovery_measurement, device_id, token, self.mode_manager.cloud_epoch)
-        if data.strip(b"\r\n"):
-            traffic.live_ack.note_forwarded(frames or [data], candidate)
+            return partial(self._recovery_measurement, device_id, token, self.mode_manager.cloud_epoch)
+        return None
 
     def _recovery_flow_device(self, session_id: str | None) -> str | None:
         if session_id is None or self._device_id_provider is None:
@@ -1383,8 +1414,35 @@ class ProxyServer:
             return await self._relay_combined_end(data, flow, combined)
         if traffic is not None:
             traffic.combined_poll = None
+        return await self._relay_cloud_before_renewal(data, flow)
+
+    async def _relay_cloud_before_renewal(self, data: bytes, flow: _CloudBoxFlow) -> str | None:
+        traffic = flow.traffic
+        renewal = traffic.renewal if traffic is not None else None
+        reply = renewal.observe_reply(data) if renewal is not None else False
         await self._relay_unmodified_cloud(data, flow)
+        if traffic is None or renewal is None or traffic.renewal is not renewal or reply is False:
+            return None
+        traffic.renewal = None
+        if reply is True and self._renewal_exchange_settled(flow, renewal, traffic):
+            logger.info("Renewing BOX connection after terminal local setting timeout (session=%s)", flow.session_id)
+            return "local_setting_session_renewal"
         return None
+
+    def _renewal_exchange_settled(
+        self, flow: _CloudBoxFlow, renewal: SessionRenewal, traffic: _SessionTraffic,
+    ) -> bool:
+        if (flow.buffer or not traffic.live_ack.at_reply_boundary or flow.writer.is_closing()
+                or renewal.reader.at_eof() or _buffered_box_bytes(renewal.reader)
+                or _buffered_box_bytes(flow.reader)):
+            return False
+        delivery = self.twin_delivery
+        session_id = flow.session_id
+        device_id = self._bound_box_device(session_id)
+        if delivery is None or session_id is None or device_id is None:
+            return False
+        delivery.poll_timeouts()
+        return self._can_renew_session(delivery, device_id, session_id)
 
     async def _relay_combined_end(
         self, data: bytes, flow: _CloudBoxFlow, combined: CombinedPoll,
@@ -1509,10 +1567,8 @@ class ProxyServer:
             self._observe_cloud_frame(frame, peer, session_id, conn_id)
 
     def _note_recovery_ack(self, traffic: _SessionTraffic | None, session_id: str | None, frame: bytes) -> None:
-        if traffic is None or self._cloud_backlog is None or self._request_readback is None:
-            return
-        match = traffic.live_ack.note_reply(frame)
-        if match is None:
+        match = traffic.live_ack.note_reply(frame) if traffic is not None else None
+        if match is None or self._cloud_backlog is None or self._request_readback is None:
             return
         device_id, token, epoch = match
         if (epoch == self.mode_manager.cloud_epoch and self._recovery_flow_device(session_id) == device_id

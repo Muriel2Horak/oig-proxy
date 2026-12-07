@@ -3,6 +3,9 @@ FROM ${BUILD_FROM}
 
 WORKDIR /app
 
+# Re-run the OS package upgrade when Supervisor builds a new app version.
+COPY config.json /app/config.json
+
 # The add-on uses Bashio for configuration. Remove the inherited template tool.
 RUN apk upgrade --no-cache \
     && apk add --no-cache python3 py3-pip dnsmasq tcpdump \
