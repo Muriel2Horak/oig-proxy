@@ -3,11 +3,10 @@
 import json
 import re
 import sys
-from ipaddress import IPv4Address, IPv4Network
+from ipaddress import IPv4Address
 from pathlib import Path
 
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
-_LANS = tuple(IPv4Network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 _RESERVED = (
     "oigpower.cz", "oigservis.cz", "in-addr.arpa", "ip6.arpa", "local", "localhost", "localdomain",
 )
@@ -34,9 +33,11 @@ def _address(value: object) -> IPv4Address:
     if not isinstance(value, str):
         raise ValueError("Expected an IPv4 string")
     address = IPv4Address(value)
-    if not any(address in network for network in _LANS):
-        raise ValueError("Not a private LAN address")
-    return address
+    # RFC 1918 only. IPv4Address.is_private also permits loopback and link-local.
+    first, second = address.packed[:2]
+    if first == 10 or (first == 172 and 16 <= second <= 31) or (first == 192 and second == 168):
+        return address
+    raise ValueError("Not a private LAN address")
 
 
 def render_records(records: object, target_server: str) -> str:

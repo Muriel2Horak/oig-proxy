@@ -56,7 +56,8 @@ def test_invalid_or_reserved_name(name):
 
 @pytest.mark.parametrize("address", [
     "127.0.0.1", "169.254.1.1", "0.0.0.0", "224.1.1.1", "8.8.8.8", "192.168.1.3\n",
-    "172.32.0.1", "172.15.255.255", "10.1.2.3,1", "192.168.01.4", "::1", None, 123,
+    "9.255.255.255", "11.0.0.0", "192.167.255.255", "192.169.0.0",
+    "172.32.0.0", "172.15.255.255", "10.1.2.3,1", "192.168.01.4", "::1", None, 123,
 ])
 def test_invalid_address(address):
     """Targets must be RFC 1918 IPv4 addresses."""
@@ -90,3 +91,11 @@ def test_no_partial_output(tmp_path, capsys):
     path.write_text(json.dumps({"dns_local_records": [ENTRY, dict(ENTRY, ipv4="bad")]}), encoding="utf-8")
     assert main(path, TARGET) != 0
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("address", [
+    "10.0.0.1", "10.255.255.254", "172.16.0.1", "172.31.255.254", "192.168.0.1", "192.168.255.254",
+])
+def test_private_lan_limits(address):
+    """Allow addresses spanning the three RFC 1918 ranges."""
+    assert render_records([dict(ENTRY, ipv4=address)], TARGET) == f"host-record=unit.home.arpa,{address},60\n"
