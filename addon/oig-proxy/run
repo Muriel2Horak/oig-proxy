@@ -43,8 +43,24 @@ if [ "$TARGET_SERVER_RAW" = "bridge.oigpower.cz" ]; then
     echo "address=/oigservis.cz/$DNS_TARGET_IP" >> /etc/dnsmasq.d/oig.conf
 fi
 
-# spustit dnsmasq (foreground &)
-/usr/sbin/dnsmasq -k --conf-dir=/etc/dnsmasq.d &
+# Keep optional records outside the Box configuration, even on a failed restart.
+start_dns() {
+    local extra=/run/oig-local-dns
+    local base=/etc/dnsmasq.d
+    if mkdir -p "$extra" && python3 /app/dns_records.py "$TARGET_SERVER_RAW" > "$extra/hosts.conf"; then
+        if [ -s "$extra/hosts.conf" ]; then
+            if /usr/sbin/dnsmasq --test --conf-dir="$base" --conf-dir="$extra" &&
+                /usr/sbin/dnsmasq -k --conf-dir="$base" --conf-dir="$extra"; then
+                return 0
+            fi
+            echo "Optional DNS failed, reverting to Box DNS only" >&2
+        fi
+    else
+        echo "Cannot load dns_local_records, starting Box DNS only" >&2
+    fi
+    exec /usr/sbin/dnsmasq -k --conf-dir="$base"
+}
+start_dns &
 
 # Připravit JSON mapu: použij novou verzi z image pouze pokud je větší
 if [ -f /app/sensor_map.json ]; then
