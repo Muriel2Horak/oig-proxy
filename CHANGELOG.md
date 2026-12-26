@@ -2,6 +2,12 @@
 
 <!-- markdownlint-disable MD024 -->
 
+## [2.2.2]
+
+- V nastavení DNS lze povolit jednotlivá přesná jména se soukromou adresou IPv4.
+  Výchozí seznam je prázdný. Při chybě doplňkových záznamů zůstane v platnosti
+  základní konfigurace pro Box. Zapnuté záznamy platí pro všechny klienty tohoto DNS.
+
 ## [2.2.0] - Unreleased
 
 Hybridní režim po návratu cloudu průběžně předává živá měření a časově

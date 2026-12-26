@@ -28,6 +28,7 @@ DEPLOY_FILES=(
     __init__.py
     config.py
     device_id.py
+    dns_records.py
     settings_constraints.py
     logging_config.py
     main.py

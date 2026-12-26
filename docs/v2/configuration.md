@@ -25,6 +25,7 @@ Tabulky pokrývají všechny volby doplňku. Typy a výchozí hodnoty odpovídaj
 | `ha_ip` | `str?` | `""` | Adresa IPv4 hostitele HA pro lokální přepis DNS. Pokud není nastavená, skript zkusí vybrat adresu podle síťové trasy a potom podle výstupu `hostname -I`. | Dotaz na jméno z LAN přes DNS hostitele HA má vrátit zvolenou adresu. Vyplňte ji, pokud automatika použije jiné rozhraní, než ze kterého je Box dostupný. |
 | `dns_override_ip` | `str?` | `""` | Výslovný cíl lokálního přepisu DNS, například adresa samostatného TCP relé. Má přednost před `ha_ip` a automatickým výběrem. Odchozí cíl proxy zůstává určen `target_server` a `target_port`. | Ověřte odpověď lokálního DNS a dostupnost proxy z cílové adresy. Hodnota, která neprojde jednoduchou kontrolou formátu IPv4, vede na `127.0.0.1`. |
 | `dns_upstream` | `str?` | `8.8.8.8` | Resolver pro ostatní dotazy dnsmasq. Python používá stejný resolver pro přímý dotaz na cloudový A záznam. Při jeho selhání zkusí použít jméno přímo. Prázdná hodnota nebo hodnota mimo očekávaný formát IPv4 použije `8.8.8.8`. | Porovnejte `dig @<ha_ip> <target_server> A` a `dig @<dns_upstream> <target_server> A`. Jestli upstream vrací lokální přepis pro Box, proxy se při pokusu o cloud může připojit sama k sobě. |
+| `dns_local_records` | seznam záznamů | `[]` | Přesná DNS jména s místní adresou IPv4 a vlastním přepínačem `enabled`. Změny platí po restartu. | Ověřte odpověď na přesné jméno, původní adresu Boxu a překlad běžného webu. |
 | `log_level` | `list(INFO\|DEBUG\|TRACE)` | `INFO` | `INFO` ukazuje start, spojení a běžný provoz. `DEBUG` přidává například obsah XML rámců a průběh MQTT discovery. `TRACE` přidává i hexadecimální bajty rámců a další podrobnou diagnostiku. | Zkontrolujte úrovně záznamů na kartě **Protokol**. Podrobné logy zvyšují objem dat a mohou obsahovat hodnoty nebo identifikátory zařízení. |
 | `proxy_status_interval` | `int` | `60` | Sekundy mezi pravidelnými publikacemi diagnostiky proxy. Hodnota 0 nebo záporná zastaví periodickou smyčku. Změna režimu, výsledek příkazu nebo obnova MQTT mohou stav publikovat i bez smyčky. | Sledujte `oig_local/oig_proxy/proxy_status/state` a startovní hlášku `Proxy status: periodic publish every …` nebo `Proxy status loop disabled`. Dostupnost Boxu ve zprávě vychází z příjmu dat v posledních 90 sekundách a je odlišná od dostupnosti cloudu. |
 | `full_refresh_interval_hours` | `int` | `24` | Kolik hodin má uplynout bez potvrzené obnovy parametrů Boxu, než je způsobilý další plánovaný dotaz `SA`. Po potvrzení ručního nebo automatického `SA` s čerstvou tabulkou se interval počítá znovu. Nula vypne plánované dotazy. | Stav poslední potvrzené obnovy a posledního denního pokusu je v `/data/parameter_refresh.json`. |
@@ -39,6 +40,24 @@ Tabulky pokrývají všechny volby doplňku. Typy a výchozí hodnoty odpovídaj
 | `maxfg_as_export_limit_readback` | `bool?` | `false` | Volitelně čte `tbl_actual:MAXFG` jako potvrzený stav `tbl_invertor_prm1:P_MAX_FEED_GRID`. Proxy potřebuje pro stejný Box předchozí přímý údaj o limitu s časem a pak novější časově srovnatelnou kladnou celočíselnou hodnotu `MAXFG`. Změna firmwaru může vyžadovat nový přímý údaj. Volba nepovoluje zápisy. | Nejprve na daném Boxu porovnejte přímý údaj `P_MAX_FEED_GRID` a `MAXFG` a ověřte, že označují stejný limit. Po zapnutí sledujte oba MQTT stavy a čas dat. Údaj o limitu označuje nastavení Boxu. Okamžitý výkon do sítě ověřte na odpovídajícím výkonovém senzoru. |
 | `telemetry_enabled` | `bool?` | `true` | Spouští provozní telemetrii na oddělený broker `telemetry.muriel-cz.cz:1883`. Běžný interval je 300 sekund. Odesílaná data mohou zahrnovat ID Boxu, hash instalace, adresu protistrany, statistiky, vybraná datová pole Boxu, události a audit příkazů. Při problémech nebo během některých událostí mohou obsahovat i výňatky z logu. Neodeslané zprávy může ukládat `/data/telemetry_buffer.db`. | V protokolu hledejte `TelemetryCollector started` a `Telemetry client connected`. Při `false` se externí sběrač nespustí. Lokální MQTT stavy a provoz Boxu přes proxy fungují samostatně. |
 | `max_concurrent_connections` | `int?` | `5` | Strop současných TCP relací od Boxu. Přebytečné spojení proxy zavře hned při přijetí. Použijte kladné číslo, hodnota 0 odmítne každé nové spojení. | Odmítnutí ukazuje log `Max concurrent connections (…) reached`. Jde o relace, takže jeden Box může během opakovaného připojování vyčerpat více míst. |
+
+## Místní DNS záznamy
+
+Prázdný seznam ponechá původní chování. Každý zapnutý záznam platí pro **všechny klienty tohoto resolveru**. Zařízení využívající jiný DNS server mohou obdržet jinou odpověď. Pravidlo se vztahuje pouze na uvedené jméno. Jeho poddomény zůstávají beze změny. Dnsmasq může pro adresu vytvořit také zpětný záznam PTR.
+
+```yaml
+dns_local_records:
+  - hostname: panel.home.arpa
+    ipv4: 192.168.10.8
+    enabled: true
+  - hostname: displej.home.arpa
+    ipv4: 192.168.10.9
+    enabled: false
+```
+
+Použijte celé DNS jméno v ASCII a soukromou adresu z rozsahů 10.0.0.0/8, 172.16.0.0/12 nebo 192.168.0.0/16. Nastavený cíl Boxu, domény OIG a jejich poddomény jsou chráněné. Při duplicitě nebo chybě aktivního záznamu se vynechá celá volitelná sada. Protokol ohlásí chybu. Dnsmasq při neúspěšné kontrole konfigurace nebo chybovém ukončení s doplňkovou sadou zkusí spustit pouze základní konfiguraci.
+
+Pro návrat nastavte `enabled: false` nebo seznam vyprázdněte a restartujte doplněk. Již uložená odpověď má TTL 60 sekund. Ověřte, že se v diagnostice Boxu dál zvyšuje počet rámců.
 
 ## Souvislosti při nastavování
 

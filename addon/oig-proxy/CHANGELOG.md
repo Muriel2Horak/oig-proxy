@@ -1,5 +1,11 @@
 <!-- markdownlint-disable MD025 -->
 
+# 2.2.2
+
+- V nastavení DNS lze povolit jednotlivá přesná jména se soukromou adresou IPv4.
+  Výchozí seznam je prázdný. Při chybě doplňkových záznamů zůstane v platnosti
+  základní konfigurace pro Box. Zapnuté záznamy platí pro všechny klienty tohoto DNS.
+
 # 2.2.0
 
 > Nastavení boxu měníte na vlastní odpovědnost. Před aktualizací si zazálohujte

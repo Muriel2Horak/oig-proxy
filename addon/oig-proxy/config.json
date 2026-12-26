@@ -1,6 +1,6 @@
 {
   "name": "OIG Proxy",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "slug": "oig_proxy",
   "description": "OIG TCP proxy v2 – async architektura, MQTT, HA discovery",
   "arch": ["amd64", "aarch64"],
@@ -28,6 +28,7 @@
     "ha_ip": "",
     "dns_override_ip": "",
     "dns_upstream": "8.8.8.8",
+    "dns_local_records": [],
     "log_level": "INFO",
     "proxy_status_interval": 60,
     "full_refresh_interval_hours": 24,
@@ -61,6 +62,7 @@
     "ha_ip": "str?",
     "dns_override_ip": "str?",
     "dns_upstream": "str?",
+    "dns_local_records": [{"hostname": "str", "ipv4": "str", "enabled": "bool"}],
     "log_level": "list(INFO|DEBUG|TRACE)",
     "proxy_status_interval": "int",
     "full_refresh_interval_hours": "int",
