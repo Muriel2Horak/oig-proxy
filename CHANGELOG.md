@@ -2,6 +2,12 @@
 
 <!-- markdownlint-disable MD024 -->
 
+## [Unreleased]
+
+- Když DNS nasměruje spojení s cloudem zpět na proxy, proxy automaticky
+  vyzkouší záložní DNS. Ochrana platí pro živá data i historii.
+  DNS pro Box a ostatní zařízení v síti zůstává beze změny.
+
 ## [2.2.2]
 
 - V nastavení DNS lze povolit jednotlivá přesná jména se soukromou adresou IPv4.

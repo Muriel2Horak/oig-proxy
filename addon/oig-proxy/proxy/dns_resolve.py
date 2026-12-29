@@ -1,23 +1,91 @@
 #!/usr/bin/env python3
-"""
-DNS resolution using an explicit DNS server.
-
-Bypasses /etc/resolv.conf and the system resolver entirely so that
-the proxy process always reaches the real cloud IP — even when the
-system resolver forwards to a local DNS (e.g. dnsmasq on HA) that
-overrides oigservis.cz → HA IP for LAN clients.
-"""
+"""Resolve the upstream separately from DNS overrides served to the BOX."""
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import socket
 import struct
+from collections.abc import Callable
+from ipaddress import IPv4Address, ip_address
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_DNS_SERVER = socket.inet_ntoa(bytes((8, 8, 8, 8)))
+BACKUP_DNS_SERVERS = (socket.inet_ntoa(bytes((1, 1, 1, 1))), DEFAULT_DNS_SERVER)
+
+
+def _ipv4(value: str) -> str | None:
+    """Canonicalize even the abbreviated numeric forms accepted by connect()."""
+    try:
+        return socket.inet_ntoa(socket.inet_aton(value))
+    except (OSError, ValueError):
+        return None
+
+
+def is_listener_address(address: str, listen_host: str) -> bool:
+    """Check a same-port target against the bound IPv4 listener, including HA aliases."""
+    ip = IPv4Address(address)
+    if ip.is_unspecified:
+        return True
+    if listen_host and not ip_address(listen_host).is_unspecified:
+        return address == listen_host
+    if ip.is_loopback or address in (os.getenv("HA_IP"), os.getenv("DNS_OVERRIDE_IP")):
+        return True
+    # A wildcard listener includes every local interface. Let the OS check
+    # ownership without making a connection or sending a packet.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.bind((address, 0))
+        except OSError as exc:
+            if exc.errno == errno.EADDRNOTAVAIL:
+                return False
+            raise
+    return True
+
+
+def _system_ipv4(hostname: str) -> str | None:
+    """Keep the original OS fallback, but check the result before opening TCP."""
+    try:
+        records = socket.getaddrinfo(hostname, None, socket.AF_INET, socket.SOCK_STREAM)
+    except OSError:
+        return None
+    return str(records[0][4][0]) if records else None
+
+
+def resolve_cloud_ipv4(
+    hostname: str, upstream: str, points_to_self: Callable[[str], bool],
+    lookup: Callable[[str, str, float], str | None],
+) -> str | None:
+    """Use independent DNS only if the primary path points back at this listener."""
+    literal = _ipv4(hostname)
+    if literal is not None:
+        return None if points_to_self(literal) else literal
+
+    source = upstream
+    address = lookup(hostname, upstream, 5.0)
+    if not address:
+        source = "system"
+        address = _system_ipv4(hostname)
+    if not address:
+        return None
+    if not points_to_self(address):
+        logger.info("Cloud host %s resolved to %s via %s", hostname, address, source)
+        return address
+
+    logger.warning("Cloud DNS loop: %s via %s points to proxy at %s", hostname, source, address)
+    for backup in BACKUP_DNS_SERVERS:
+        if backup == upstream:
+            continue
+        alternative = lookup(hostname, backup, 2.0)
+        if alternative and not points_to_self(alternative):
+            logger.info(
+                "Cloud host %s resolved to %s via %s (DNS fallback)", hostname, alternative, backup,
+            )
+            return alternative
+    return None
 
 
 def _skip_dns_name(data: bytes, offset: int) -> int:
