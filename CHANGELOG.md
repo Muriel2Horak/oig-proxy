@@ -2,11 +2,15 @@
 
 <!-- markdownlint-disable MD024 -->
 
-## [Unreleased]
+## [2.2.3]
 
-- Když DNS nasměruje spojení s cloudem zpět na proxy, proxy automaticky
-  vyzkouší záložní DNS. Ochrana platí pro živá data i historii.
-  DNS pro Box a ostatní zařízení v síti zůstává beze změny.
+- Pokud DNS vrátí pro cloud adresu a port samotné proxy, doplněk se už
+  nepřipojuje sám k sobě. Pro spojení s cloudem automaticky vyzkouší
+  záložní DNS `1.1.1.1` a `8.8.8.8`.
+- Když překlad selže, proxy ho zkusí znovu při dalším pokusu o spojení
+  po alespoň 10 sekundách. Čekání nespotřebuje pokusy o doposlání historie.
+- Po aktualizaci není potřeba měnit nastavení. DNS pro box i ostatní
+  zařízení v domácnosti zůstává beze změny.
 
 ## [2.2.2]
 
