@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 
 from .crc import _crc16_table, crc16_modbus
 from .frame import MAX_FRAME_BYTES
+from .parser import matches_remote_setting
 
 _MAX_AGE = 900
 _SESSION_WINDOW = 60
@@ -400,6 +401,8 @@ class _PlainProof:
     attempts: list[_Wire] = field(default_factory=list)
     confirmed: dict[float, _Sample] = field(default_factory=dict)
     latest_poll: float | None = None
+    # A timer ACK cannot disambiguate concurrent commands to the same BOX.
+    timer_candidate: _Pending | None = None
 
     def accepts(self, profile: VerProfile, layout: bool) -> bool:
         return all(wire.matches(profile) and _setting_layout(wire) == layout for wire in self.attempts)
@@ -451,6 +454,7 @@ class _Flow:
     clock_poll: tuple[_Sample, float] | None = None
     clock_poll_used: bool = False
     plain_poll: float | None = None
+    awaiting_event: _Pending | None = None
 
 
 def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -493,6 +497,32 @@ def confirmed_profile(
     if profile is not None and any(not attempt.matches(profile) for attempt in attempts):
         return None, True
     return profile, conflict
+
+
+def is_timer_ack(wire: _Wire) -> bool:
+    """A legacy timer receipt identifies neither the command nor its time."""
+    return (wire.order == ("Result", "Reason", "Tmr", "CRC")
+            and wire.fields["Result"] == "ACK" and wire.fields["Reason"] == "Setting"
+            and _positive_counter(wire.fields["Tmr"]) is not None)
+
+
+def setting_event_stamp(setting: _Wire, event: _Wire, sent: float, received: float) -> float | None:
+    """Correlate a CRC-only BOX event using the command's local DT, not its later UTC send time."""
+    fields = event.fields
+    command = setting.fields
+    if (event.ver is not None or not _plain_table(event) or fields["TblName"] != "tbl_events"
+            or fields.get("Type") != "Setting" or fields["ID_Device"] != command["ID_Device"]
+            or not 0 <= received - sent <= _SESSION_WINDOW):
+        return None
+    if not matches_remote_setting(fields.get("Content", ""), command["TblName"],
+                                  command["TblItem"], command["NewValue"]):
+        return None
+    issued = recent_protocol_timestamp(command["DT"], sent)
+    stamp = recent_protocol_timestamp(fields["DT"], received)
+    if (issued is None or stamp is None or sent - issued > _SESSION_WINDOW
+            or not 0 <= stamp - issued <= _SESSION_WINDOW):
+        return None
+    return stamp
 
 
 def _consistent_attempt(existing: _Enrollment | None, plain: _PlainProof, wire: _Wire, layout: bool) -> bool:
@@ -686,6 +716,7 @@ class VerProfiles:
                 flow.pending = flow.firmware_poll = flow.last_dated = None
                 flow.last_native = flow.clock_poll = None
                 flow.plain_poll = None
+                flow.awaiting_event = None
 
     @staticmethod
     def _reset_transport(proof: _DeviceProof) -> None:
@@ -949,11 +980,19 @@ class VerProfiles:
         if proof is not None:
             self._retire(device_id, proof, "counter_storage_failed")
 
+    def _cancel_timer_candidate(self, device_id: str) -> None:
+        """A new local command competes with any undated receipt on another socket."""
+        proof = self._proofs.get(device_id)
+        if proof is not None and proof.plain is not None:
+            proof.plain.timer_candidate = None
+
     def note_local_send(self, session_id: str | None) -> None:
         """Prevent a locally generated Setting from proving a Cloud layout."""
         if session_id is not None and (flow := self._flows.get(session_id)) is not None:
+            self._cancel_timer_candidate(flow.device_id)
             flow.occupied = True
             flow.plain_poll = None
+            flow.awaiting_event = None
             flow.pending = None
             flow.clock_poll = None
 
@@ -1103,15 +1142,14 @@ class VerProfiles:
         self.status(device_id)
         if poll:
             flow.pending = None
+            flow.awaiting_event = None
             flow.plain_poll = proof.plain.latest_poll = now
             if fields.get("Result") == "IsNewFW":
                 self._observe_firmware(device_id, proof, _Sample(wire, now, session), flow)
             return None
         return self._plain_table_sample(device_id, proof, flow, _Sample(wire, now, session))
 
-    def _plain_table_sample(
-        self, device_id: str, proof: _DeviceProof, flow: _Flow, sample: _Sample,
-    ) -> int | None:
+    def _fresh_plain_stamp(self, proof: _DeviceProof, sample: _Sample) -> float | None:
         fields = sample.wire.fields
         stamp = recent_protocol_timestamp(fields["DT"], sample.at)
         if stamp is None or stamp <= self._started or stamp < proof.cutoff:
@@ -1124,6 +1162,17 @@ class VerProfiles:
         if len(proof.seen) >= 4096:
             return None
         proof.seen[signature] = sample.at
+        return stamp
+
+    def _plain_table_sample(
+        self, device_id: str, proof: _DeviceProof, flow: _Flow, sample: _Sample,
+    ) -> int | None:
+        fields = sample.wire.fields
+        stamp = self._fresh_plain_stamp(proof, sample)
+        if stamp is None:
+            if fields.get("TblName") == "tbl_events" and fields.get("Type") == "Setting":
+                flow.awaiting_event = None
+            return None
         flow.last_dated = replace(sample, at=min(stamp, sample.at))
         if fields["TblName"] == "tbl_box_prms" and fields.get("SW"):
             self._observe_firmware(device_id, proof, flow.last_dated, flow)
@@ -1134,7 +1183,24 @@ class VerProfiles:
         proof.latest_box = max(proof.latest_box, stamp)
         proof.samples.append(flow.last_dated)
         proof.block = "box_profile_unconfirmed"
+        self._observe_plain_event(proof, flow, sample)
         return int(fields["ID_Set"]) if self.status(device_id).profile is not None else None
+
+    def _observe_plain_event(self, proof: _DeviceProof, flow: _Flow, sample: _Sample) -> None:
+        pending = flow.awaiting_event
+        if pending is None or proof.plain is None:
+            return
+        if pending is not proof.plain.timer_candidate or sample.at - pending.received > _SESSION_WINDOW:
+            flow.awaiting_event = None
+            return
+        fields = sample.wire.fields
+        if fields.get("TblName") != "tbl_events" or fields.get("Type") != "Setting":
+            return
+        flow.awaiting_event = None
+        stamp = setting_event_stamp(pending.sample.wire, sample.wire, pending.received, sample.at)
+        if (stamp is not None and not proof.ambiguous_layout and proof.epoch == pending.epoch
+                and self._native_reason(proof, sample.at) == "ready"):
+            self._confirm_plain(flow, proof, pending, proof.plain, stamp)
 
     def observe_box(self, raw: bytes, session_id: str | None) -> int | None:
         """Consume native BOX evidence and expose a qualified counter if present."""
@@ -1203,11 +1269,19 @@ class VerProfiles:
             return _positive_counter(fields.get("ID_Set", ""))
         return None
 
+    @staticmethod
+    def _update_event_wait(flow: _Flow, wire: _Wire | None) -> None:
+        # END closes a Cloud transaction. BOX event tables may arrive later on this socket.
+        if (wire is None or wire.fields.get("Reason") == "Setting"
+                or wire.fields.get("Result") not in {"END", "ACK"}):
+            flow.awaiting_event = None
+
     def _plain_cloud(self, raw: bytes, flow: _Flow, proof: _DeviceProof, plain: _PlainProof) -> None:
         """One observed poll can establish at most one live Cloud exchange."""
         poll, flow.plain_poll = flow.plain_poll, None
         flow.pending = None
         wire = _parse(raw, allow_repeated_identity=False)
+        self._update_event_wait(flow, wire)
         if wire is None:
             if b"<Reason>Setting" in raw:
                 self._withdraw_layout(flow.device_id, proof)
@@ -1215,6 +1289,7 @@ class VerProfiles:
         fields = wire.fields
         if fields.get("Reason") != "Setting":
             return
+        plain.timer_candidate = None
         device = flow.device_id
         existing = self._enrollments.get(device)
         layout = _setting_layout(wire)
@@ -1230,6 +1305,7 @@ class VerProfiles:
         if (poll is not None and 0 <= now - poll <= _SESSION_WINDOW
                 and stamp is not None and now - stamp <= _SESSION_WINDOW):
             flow.pending = _Pending(_Sample(wire, stamp, None), now, proof.epoch, layout)
+            plain.timer_candidate = flow.pending
 
     def _confirm_plain(
         self, flow: _Flow, proof: _DeviceProof, pending: _Pending, plain: _PlainProof, stamp: float,
@@ -1403,8 +1479,13 @@ class VerProfiles:
 
     def _observe_reply(self, wire: _Wire, session_id: str | None, now: float) -> None:
         flow = self._flows.get(session_id) if session_id is not None else None
-        if flow is None or flow.quarantined or flow.pending is None:
+        if flow is None or flow.quarantined:
             return
+        flow.awaiting_event = None
+        if flow.pending is not None:
+            self._match_pending_reply(flow, flow.pending, wire, now)
+
+    def _match_pending_reply(self, flow: _Flow, pending: _Pending, wire: _Wire, now: float) -> None:
         fields = _receipt_fields(wire)
         if (fields is None or fields.get("Result") == "NACK"
                 or fields.get("ID_Device", flow.device_id) != flow.device_id):
@@ -1412,16 +1493,25 @@ class VerProfiles:
             return
         if fields.get("Reason") != "Setting":
             return
-        pending, flow.pending = flow.pending, None
+        flow.pending = None
         proof = self._proofs[flow.device_id]
+        if (proof.ambiguous_layout or pending.epoch != proof.epoch
+                or not 0 <= now - pending.received <= _SESSION_WINDOW
+                or self._native_reason(proof, now) != "ready"):
+            return
+        if proof.plain is not None and is_timer_ack(wire):
+            flow.awaiting_event = pending
+            return
+        self._dated_reply(flow, proof, wire, pending, fields)
+
+    def _dated_reply(
+        self, flow: _Flow, proof: _DeviceProof, wire: _Wire, pending: _Pending, fields: dict[str, str],
+    ) -> None:
         profile = proof.candidate
         stamp = self.box_timestamp(flow.device_id, fields.get("Rdt", ""))
         command = pending.sample.wire.fields
-        if (proof.ambiguous_layout or pending.epoch != proof.epoch
-                or stamp is None or stamp < pending.sample.at - 2
-                or not 0 <= now - pending.received <= _SESSION_WINDOW
+        if (stamp is None or stamp < pending.sample.at - 2
                 or wire.ver is not None and (profile is None or not wire.matches(profile))
-                or self._native_reason(proof, now) != "ready"
                 or any(fields.get(tag, command[expected]) != command[expected]
                        for tag, expected in _SETTING_REPLY_ECHOES.items())):
             return

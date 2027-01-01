@@ -2,6 +2,16 @@
 
 <!-- markdownlint-disable MD024 -->
 
+## [2.2.6]
+
+- U některých boxů zůstalo místní ovládání ve stavu `cloud_evidence_pending`,
+  i když box potvrdil obě změny z aplikace OIG. Tyto boxy v potvrzení
+  neuvádějí čas. Proxy nově ověří i následnou událost změny stejného
+  parametru na požadovanou hodnotu na stejném spojení.
+- Při aktualizaci může proxy použít obě již potvrzené změny z místního
+  archivu. Pokud jsou v něm úplné záznamy, nemusíte je znovu provádět.
+  Samotné potvrzení bez času a bez odpovídající události nestačí.
+
 ## [2.2.5]
 
 - Místní ovládání nově podporuje i boxy, které posílají tabulky bez

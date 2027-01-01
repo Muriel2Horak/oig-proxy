@@ -74,6 +74,13 @@ stejného formátu. Nejprve je hledá v místním archivu. Pokud tam nejsou,
 počká na běžné změny z aplikace OIG, které box potvrdí. Není nutné
 zapínat DEBUG ani měnit parametry jen kvůli ověření.
 
+Některé boxy posílají potvrzení bez času. Od verze 2.2.6 proxy v takovém
+případě čeká ještě na zprávu boxu o změně stejného parametru na požadovanou
+hodnotu. Obě zprávy musí přijít po konkrétním příkazu na stejném spojení.
+Pokud už máte v místním archivu dvě takto potvrzené změny, po aktualizaci
+nejprve počkejte na čerstvá data boxu a zkontrolujte stav profilu.
+Proxy při ověřování příkazy z archivu znovu neodesílá.
+
 U režimu boxu, proudu, přetoků a povolených fázových korekcí uvidíte senzor
 pro čtení a vedle něj ovladač s příponou `_cfg`. Oba používají stav hlášený
 boxem. Požadavek odešlete ovladačem. Senzor se změní po novém potvrzení.

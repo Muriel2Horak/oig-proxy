@@ -47,6 +47,12 @@ distinct counters and a recent poll. Only Cloud Settings confirmed by the
 same box can establish the outbound profile. At least two distinct message
 IDs, matching layouts and an unambiguous checksum profile are required.
 Each exchange needs its own poll, Setting and timely ACK on the same connection.
+For a CRC-only ACK with `Reason=Setting` and `Tmr` instead of `Rdt`, the proxy
+also requires a subsequent dated `tbl_events` remote change on the same BOX
+connection within 60 seconds of the command. The device, table, item and new
+value must match. A Cloud END or ordinary table traffic after the receipt
+does not end this wait. A new poll or competing command invalidates it.
+The same check applies when restoring evidence from the local capture.
 Newer unconfirmed attempts can disqualify a profile or advance counters.
 They never establish it. The proxy can use the local archive or learn live
 with capture disabled. The stored transport type keeps legacy poll handling
