@@ -18,11 +18,11 @@ from uuid import uuid4
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Callable
 
-from protocol.archive_enrollment import scan_archive_enrollment_with_clock
+from protocol.archive_enrollment import ArchiveEnrollment, scan_archive_enrollment_with_clock
 from protocol.frames import build_setting_frame, czech_local_datetime_from_epoch
 from protocol.parser import parse_parameter_change, same_setting_value
 from protocol.ver_profile import (
-    ProfileStatus, VerProfile, VerProfiles, matches_setting_poll, native_frame_fields, parse_setting_reply,
+    ProfileStatus, VerProfile, VerProfiles, native_frame_fields, parse_setting_reply, qualified_poll,
 )
 from settings_constraints import AC_CHARGE_CONTROL, PowerControlLimits, is_setting_allowed, validate_setting_value
 from telemetry.settings_audit import (
@@ -243,13 +243,14 @@ class TwinDelivery:
         self._local_inflight: _LocalInflight | None = None
         self._counter_state_path = counter_state_path
         self._counters = self._load_counters()
+        self._unsaved_counters: dict[str, _CounterState] = {}
 
         self._recorded_terminal: dict[str, SettingStep] = {}
         self._on_result = on_result
         self._profiles = VerProfiles(state_path=profile_state_path)
         self._archive_path = archive_path
         self._archive_cutoff = time.time()
-        self._archive_attempts: dict[str, tuple[VerProfile, int]] = {}
+        self._archive_attempts: dict[str, tuple[VerProfile | None, int]] = {}
         self._archive_cloud_revision: dict[str, int] = defaultdict(int)
         self._last_profile_status: dict[str, ProfileStatus] = {}
         self._on_profile_change = on_profile_change
@@ -290,7 +291,7 @@ class TwinDelivery:
         if basis is None or self._archive_attempts.get(device_id) == basis:
             return False
         self._archive_attempts[device_id] = basis
-        model, epoch = basis
+        model, _ = basis
         box_clock_offset = self._profiles.box_clock_offset(device_id)
         revision = self._archive_cloud_revision[device_id]
         historical = await asyncio.to_thread(
@@ -298,6 +299,15 @@ class TwinDelivery:
             box_clock_offset=box_clock_offset,
         )
         if historical is None or self._archive_cloud_revision[device_id] != revision:
+            return False
+        return self._adopt_archive(device_id, basis, historical)
+
+    def _adopt_archive(
+        self, device_id: str, basis: tuple[VerProfile | None, int], historical: ArchiveEnrollment,
+    ) -> bool:
+        model, epoch = basis
+        model = model or historical.profile
+        if model is None:
             return False
         layout = (device_id, model, epoch, historical.include_tto)
         if not self._profiles.can_adopt_archive_profile(*layout, firmware=historical.firmware):
@@ -650,16 +660,19 @@ class TwinDelivery:
         self._counters[device_id] = state
 
     def _observe_counters(self, device_id: str, msg_id: int | None, id_set: int | None) -> None:
-        current = self._counters.get(device_id, _CounterState())
-        if msg_id is not None and msg_id <= (current.msg_id or 0):
-            msg_id = None
-        if id_set is not None and id_set <= (current.id_set or 0):
-            id_set = None
-        if msg_id is not None or id_set is not None:
-            self._store_counters(device_id, _CounterState(
-                msg_id if msg_id is not None else current.msg_id,
-                id_set if id_set is not None else current.id_set,
-            ))
+        current = self._unsaved_counters.get(device_id) or self._counters.get(device_id, _CounterState())
+        updated = _CounterState(
+            max(msg_id or 0, current.msg_id or 0) or None,
+            max(id_set or 0, current.id_set or 0) or None,
+        )
+        if updated == current and device_id not in self._unsaved_counters:
+            return
+        try:
+            self._store_counters(device_id, updated)
+        except ValueError:
+            self._unsaved_counters[device_id] = updated
+            raise
+        self._unsaved_counters.pop(device_id, None)
 
     def observe_id_set(self, id_set: int | None, device_id: str = "") -> None:
         if self._valid_counter(id_set, _MAX_ID_SET):
@@ -1316,8 +1329,8 @@ class TwinDelivery:
 
     def valid_local_poll(self, raw: bytes, device_id: str) -> bool:
         """Qualify the poll with the current proof before opening a write slot."""
-        profile = self._refresh_profile_status(device_id).profile
-        return self._box_writes_enabled and profile is not None and matches_setting_poll(raw, device_id, profile)
+        status = self._refresh_profile_status(device_id)
+        return self._box_writes_enabled and qualified_poll(raw, device_id, status)
 
     def local_wire_deadline(self, session_id: str | None) -> float | None:
         """Expose the existing deadline for an offline socket waiting for its reply."""
@@ -1943,6 +1956,8 @@ class TwinDelivery:
             try:
                 self._observe_counters(device_id, msg_id, id_set)
             except ValueError:
+                self._profiles.counter_storage_failed(device_id)
+                self._refresh_profile_status(device_id)
                 logger.warning("Could not preserve Cloud Setting counters for %s", device_id, exc_info=True)
 
     def begin_cloud_setting(

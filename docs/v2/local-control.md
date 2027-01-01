@@ -39,8 +39,8 @@ verze evidovaná Supervisorem.
 <!-- markdownlint-enable MD013 -->
 
 Stropy v aplikaci omezují hodnoty příkazů. Hodnotu uloženou v boxu nastavíte
-příslušnou entitou `_cfg`. Po restartu nebo aktualizaci proxy ověří kontrolní
-součet `ver` z čerstvých rámců boxu. Formát a počítadlo zápisů může využít
+příslušnou entitou `_cfg`. Po restartu nebo aktualizaci proxy běžně ověří
+kontrolní součet `ver` z čerstvých rámců boxu. Formát a počítadlo zápisů může využít
 ze zachovaných dat nebo obnovit z doloženého cloudového zápisu v archivu rámců.
 Při obnově z archivu použije i časový posun ověřený z čerstvých rámců.
 Při změně kontrolního součtu se zápis dočasně zablokuje. Pokud proxy už
@@ -55,9 +55,24 @@ bude k jeho získání potřeba nový potvrzený zápis z cloudu.
 
 V hybridním režimu může proxy při posunutém čase použít čas z běžných
 odpovědí cloudu. Profil `ver` dál ověřuje z čerstvých rámců boxu.
-Pokud diagnostika dál hlásí `cloud_evidence_pending`, proveďte jednu běžnou
-změnu z cloudu a ověřte její potvrzení boxem. Dokud je profil připravený,
-může proxy odesílat příkazy i bez cloudu. [Režimy proxy](proxy_modes.md)
+Dokud je profil připravený, může proxy odesílat příkazy i bez cloudu.
+[Režimy proxy](proxy_modes.md)
+
+### Co když senzory fungují a místní zápis čeká na box?
+
+Od verze 2.2.5 umí proxy ověřit i boxy, jejichž tabulky neobsahují `ver`.
+Ponechte online nebo hybridní režim. Po aktualizaci počkejte, až box pošle
+šest čerstvých tabulek s různými čísly a platný dotaz na nové nastavení.
+V **OIG Diagnostice** sledujte **Lokální zápis – ověřený profil ver**.
+Stav **Zapnuto** znamená, že je profil připravený. Samotná aktualizace
+nepovolí zápisy, které máte v konfiguraci zakázané.
+
+Pokud důvod zůstává `cloud_evidence_pending`, chybí potvrzení z cloudu.
+Boxům s `ver` v tabulkách obvykle stačí jeden potvrzený příkaz. U boxů
+bez `ver` v tabulkách potřebuje proxy nejméně dva různé potvrzené příkazy
+stejného formátu. Nejprve je hledá v místním archivu. Pokud tam nejsou,
+počká na běžné změny z aplikace OIG, které box potvrdí. Není nutné
+zapínat DEBUG ani měnit parametry jen kvůli ověření.
 
 U režimu boxu, proudu, přetoků a povolených fázových korekcí uvidíte senzor
 pro čtení a vedle něj ovladač s příponou `_cfg`. Oba používají stav hlášený
@@ -195,7 +210,7 @@ další automatizace i přímé příkazy MQTT.
 - Při `nack`, `timeout` nebo `dropped` ověřte výsledek, čas a stav boxu.
   Pokud se výsledek neaktualizoval, podívejte se do záložky **Protokol** aplikace.
   Neplatný nebo nepovolený vstup se může objevit jen v protokolu.
-- Při `cloud_evidence_pending` chybí potvrzený cloudový zápis pro profil.
+- Při `cloud_evidence_pending` chybí dostatek potvrzení z cloudu.
   Při `box_evidence_stale` potřebuje nová data boxu.
   Pokud box ohlásí změnu firmwaru, proxy profil ověří znovu.
 - Po restartu může HA zobrazit poslední potvrzený stav z cache.

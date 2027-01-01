@@ -1,5 +1,16 @@
 <!-- markdownlint-disable MD025 -->
 
+# 2.2.5
+
+- Místní ovládání nově podporuje i boxy, které posílají tabulky bez
+  `ver`. Dříve mohla diagnostika trvale hlásit `waiting_for_box`, i když
+  se hodnoty senzorů normálně měnily.
+- Proxy ověří formát příkazu z nejméně dvou různých zápisů z cloudu,
+  které stejný box potvrdil. Využije místní archiv nebo nová potvrzení.
+  Staré příkazy znovu neposílá. Při rozporu zůstává zápis zablokovaný.
+- Událost `HG IV Start` nyní nastaví v Home Assistantu režim Home UPS
+  stejně jako `HG IV-UPS Start`. Aktualizuje se senzor i ovladač `_cfg`.
+
 # 2.2.4
 
 - Po výpadku se může místní ovládání znovu zpřístupnit i bez dalšího zápisu

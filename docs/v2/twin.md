@@ -28,7 +28,8 @@ deciding whether to issue a new command.
 
 ## Profile qualification
 
-The proxy learns the Setting checksum (`ver`) from fresh native Box frames.
+For boxes that include `ver`, the proxy learns the Setting checksum from fresh
+native Box frames.
 The outbound layout and counters come from a normal Cloud Setting and its
 matching Box ACK on the same TCP connection. This live qualification works
 with capture logging disabled and with or without a firmware report.
@@ -39,6 +40,17 @@ restore missing outbound evidence from the most recent verifiable Cloud
 transaction for this Box. The scan covers up to seven days and 250,000
 retained frames. It reads the archive without editing it and preserves
 higher outbound counters seen after the qualifying exchange.
+
+Some boxes send CRC-only tables and standalone polls, while Cloud Settings
+still carry `ver`. For this transport the proxy checks six fresh tables with
+distinct counters and a recent poll. Only Cloud Settings confirmed by the
+same box can establish the outbound profile. At least two distinct message
+IDs, matching layouts and an unambiguous checksum profile are required.
+Each exchange needs its own poll, Setting and timely ACK on the same connection.
+Newer unconfirmed attempts can disqualify a profile or advance counters.
+They never establish it. The proxy can use the local archive or learn live
+with capture disabled. The stored transport type keeps legacy poll handling
+separate from boxes that send `ver`.
 
 An inconsistent BOX checksum retires the current proof and invalidates
 queued writes. Only the previously confirmed layout for that BOX can be
