@@ -43,7 +43,7 @@ try:
     from ..twin.delivery import TwinDelivery
     from .cloud_backlog import BacklogEntry, CloudBacklog
     from .combined_poll import PLAIN_CLOUD_END, CombinedPoll, SessionRenewal
-    from .dns_resolve import DEFAULT_DNS_SERVER, resolve_a_record
+    from .dns_resolve import DEFAULT_DNS_SERVER, is_listener_address, resolve_a_record, resolve_cloud_ipv4
     from .history_replay import (
         HISTORY_TABLES, HISTORY_TAGS, history_device, history_reply_issue, is_expired_history, upload_history,
     )
@@ -73,7 +73,9 @@ except ImportError:
     from twin.delivery import TwinDelivery  # type: ignore[no-redef]
     from proxy.cloud_backlog import BacklogEntry, CloudBacklog  # type: ignore[no-redef]
     from proxy.combined_poll import PLAIN_CLOUD_END, CombinedPoll, SessionRenewal  # type: ignore[no-redef]
-    from proxy.dns_resolve import DEFAULT_DNS_SERVER, resolve_a_record  # type: ignore[no-redef]
+    from proxy.dns_resolve import (  # type: ignore[no-redef]
+        DEFAULT_DNS_SERVER, is_listener_address, resolve_a_record, resolve_cloud_ipv4,
+    )
     from proxy.history_replay import (  # type: ignore[no-redef]
         HISTORY_TABLES, HISTORY_TAGS, history_device, history_reply_issue, is_expired_history, upload_history,
     )
@@ -93,6 +95,8 @@ logger = logging.getLogger(__name__)
 
 
 TRACE_LEVEL = 5
+CLOUD_DNS_RETRY_S = 10.0
+CLOUD_DNS_TIMEOUT_S = 12.0
 CLOUD_REPLAY_INTERVAL_S = 10.0
 CLOUD_REPLAY_ATTEMPT_LIMIT = 2
 CLOUD_REPLAY_BATCH_NACK_LIMIT = 3
@@ -365,7 +369,9 @@ class ProxyServer:
         self.cloud_timeouts: int = 0
         self.cloud_errors: int = 0
         self._active_connection_count: int = 0
-        self._cloud_ip: str = self.config.cloud_host
+        self._cloud_ip: str | None = None
+        self._cloud_dns_lock = asyncio.Lock()
+        self._cloud_dns_retry_at = 0.0
 
     def configure_parameter_readback(
         self, *, on_sa_confirmed: Callable[[float], None],
@@ -386,22 +392,51 @@ class ProxyServer:
             except (sqlite3.Error, OSError):
                 logger.exception("Cloud history storage unavailable; offline history will receive no local ACK")
 
+    def _listener_check(self) -> Callable[[str], bool]:
+        """Snapshot the listener on the event loop before dispatching DNS work."""
+        if self._server and self._server.sockets:
+            host, port = self._server.sockets[0].getsockname()[:2]
+        else:
+            host, port = self.config.proxy_host, self.config.proxy_port
+        same_port = port == self.config.cloud_port
+        return lambda address: same_port and is_listener_address(address, host)
+
+    async def _cloud_destination(self) -> str | None:
+        """Share one checked IP and one retry window between live and history connections."""
+        async with self._cloud_dns_lock:
+            if self.mode_manager.force_offline_enabled() or time.monotonic() < self._cloud_dns_retry_at:
+                return None
+            try:
+                points_to_self = self._listener_check()
+                if self._cloud_ip and not points_to_self(self._cloud_ip):
+                    return self._cloud_ip
+                query = asyncio.to_thread(
+                    resolve_cloud_ipv4, self.config.cloud_host,
+                    getattr(self.config, "dns_upstream", DEFAULT_DNS_SERVER),
+                    points_to_self, resolve_a_record,
+                )
+                self._cloud_ip = await asyncio.wait_for(query, timeout=CLOUD_DNS_TIMEOUT_S)
+            except (OSError, ValueError) as exc:
+                self._cloud_ip = None
+                logger.warning("Cloud endpoint check failed: %s", exc)
+            if self._cloud_ip is None:
+                self._cloud_dns_retry_at = time.monotonic() + CLOUD_DNS_RETRY_S
+                logger.warning("No usable Cloud address for %s, retry in %gs",
+                               self.config.cloud_host, CLOUD_DNS_RETRY_S)
+            if self.mode_manager.force_offline_enabled():
+                return None
+            return self._cloud_ip
+
+    async def _open_cloud_connection(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        address = await self._cloud_destination()
+        if address is None:
+            raise OSError("Cloud DNS has no usable destination")
+        return await asyncio.wait_for(
+            asyncio.open_connection(address, self.config.cloud_port), timeout=self.config.cloud_connect_timeout,
+        )
+
     async def start(self) -> None:
         """Spustí TCP server."""
-        dns_upstream = getattr(self.config, "dns_upstream", DEFAULT_DNS_SERVER)
-        resolved = resolve_a_record(self.config.cloud_host, dns_upstream)
-        if resolved:
-            self._cloud_ip = resolved
-            logger.info(
-                "☁️ Cloud host %s resolved to %s via %s",
-                self.config.cloud_host, resolved, dns_upstream,
-            )
-        else:
-            self._cloud_ip = self.config.cloud_host
-            logger.warning(
-                "⚠️ Could not resolve %s via %s, using hostname directly",
-                self.config.cloud_host, dns_upstream,
-            )
         await self._open_cloud_backlog()
         self._server = await asyncio.start_server(
             self._handle_box_connection,
@@ -410,6 +445,8 @@ class ProxyServer:
         )
         addr = self._server.sockets[0].getsockname() if self._server.sockets else "?"
         logger.info("🚀 OIG Proxy v2 naslouchá na %s:%s", *addr[:2])
+        if not self.mode_manager.is_offline():
+            await self._cloud_destination()
         self._start_cloud_replay()
 
     async def serve_forever(self) -> None:
@@ -523,14 +560,27 @@ class ProxyServer:
                 next_attempt = loop.time() + CLOUD_REPLAY_INTERVAL_S
 
     async def _replay_oldest_history(self, backlog: CloudBacklog, expected: str) -> None:
+        address = await self._cloud_destination()
+        if address is None:
+            return
         reservation = await self._reserve_history_attempt(backlog, expected)
         if reservation is None:
             return
         row, attempt = reservation
-        failure = await self._upload_history_failure(row.frame)
+        try:
+            reply = await upload_history(
+                address, self.config.cloud_port, row.frame, self.config.cloud_connect_timeout,
+            )
+        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as exc:
+            failure: str | None = type(exc).__name__
+        else:
+            failure = history_reply_issue(reply)
         if failure is not None:
             await self._record_history_failure(backlog, row, attempt, failure)
             return
+        await self._confirm_history_upload(backlog, row)
+
+    async def _confirm_history_upload(self, backlog: CloudBacklog, row: BacklogEntry) -> None:
         if await backlog.acknowledge(row.device_id, row.sequence):
             table = infer_table_name(row.frame.decode("utf-8", errors="replace"))
             logger.info("Cloud ACK confirmed history item %s (%s)", row.sequence, table)
@@ -569,15 +619,6 @@ class ProxyServer:
                 logger.info("Cloud history item %s expired before replay", row.sequence)
         return None
 
-    async def _upload_history_failure(self, frame: bytes) -> str | None:
-        try:
-            reply = await upload_history(
-                self._cloud_ip, self.config.cloud_port, frame, self.config.cloud_connect_timeout,
-            )
-        except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as exc:
-            return type(exc).__name__
-        return history_reply_issue(reply)
-
     @staticmethod
     async def _record_history_failure(
         backlog: CloudBacklog, row: BacklogEntry, attempt: int, reason: str,
@@ -598,8 +639,10 @@ class ProxyServer:
             return await backlog.discard(row.device_id, row.sequence)
         result = await backlog.discard_nack(row.device_id, row.sequence, CLOUD_REPLAY_BATCH_NACK_LIMIT)
         if result.abandoned_remaining is not None:
-            logger.warning("Cloud history batch abandoned for box %s after %s consecutive NACKs; discarded %s remaining items",
-                           row.device_id, CLOUD_REPLAY_BATCH_NACK_LIMIT, result.abandoned_remaining)
+            logger.warning(
+                "Cloud history batch abandoned for box %s after %s consecutive NACKs; discarded %s remaining items",
+                row.device_id, CLOUD_REPLAY_BATCH_NACK_LIMIT, result.abandoned_remaining,
+            )
         return result.removed
 
     def _close_idle_offline_connections(self) -> None:
@@ -819,10 +862,7 @@ class ProxyServer:
         try:
             if self._claim_cloud_attempt(session_id):
                 try:
-                    cloud_reader, cloud_writer = await asyncio.wait_for(
-                        asyncio.open_connection(self._cloud_ip, self.config.cloud_port),
-                        timeout=self.config.cloud_connect_timeout,
-                    )
+                    cloud_reader, cloud_writer = await self._open_cloud_connection()
                 except OSError as exc:
                     failure_type, fallback = self._record_cloud_connect_error(
                         exc, session_conn_id, peer_str, session_id,

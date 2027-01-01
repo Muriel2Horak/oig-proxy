@@ -1,5 +1,15 @@
 <!-- markdownlint-disable MD025 -->
 
+# 2.2.3
+
+- Pokud DNS vrátí pro cloud adresu a port samotné proxy, doplněk se už
+  nepřipojuje sám k sobě. Pro spojení s cloudem automaticky vyzkouší
+  záložní DNS `1.1.1.1` a `8.8.8.8`.
+- Když překlad selže, proxy ho zkusí znovu při dalším pokusu o spojení
+  po alespoň 10 sekundách. Čekání nespotřebuje pokusy o doposlání historie.
+- Po aktualizaci není potřeba měnit nastavení. DNS pro box i ostatní
+  zařízení v domácnosti zůstává beze změny.
+
 # 2.2.2
 
 - V nastavení DNS lze povolit jednotlivá přesná jména se soukromou adresou IPv4.
