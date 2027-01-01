@@ -310,6 +310,23 @@ async def test_pipe_box_to_cloud_stops_on_empty_read():
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("started", [False, True])
+async def test_hybrid_read_failure_reports_phase_and_socket_error(caplog, dummy_writer_factory, started):
+    """Keep the original routing signal and diagnose a reset without logging payloads."""
+    proxy = ProxyServer(make_config(proxy_mode="hybrid"))
+    reader = AsyncMock(spec=asyncio.StreamReader)
+    reader.read.side_effect = ConnectionResetError(104, "sensitive socket detail")
+    traffic = _SessionTraffic(box_started=started)
+    with caplog.at_level(logging.INFO):
+        reason = await proxy._pipe_cloud_to_box(reader, dummy_writer_factory(), session_id="test", traffic=traffic)
+    assert reason == "read_error"
+    assert "error=ConnectionResetError errno=104" in caplog.text
+    assert f"box_started={started} cloud_started=False" in caplog.text
+    assert "elapsed_ms=" in caplog.text and "session=test" in caplog.text
+    assert "sensitive socket detail" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_pipe_cloud_to_box_forwards_data():
     """_pipe_cloud_to_box přeposílá data od cloudu do box_writer."""
     cfg = make_config()

@@ -203,6 +203,7 @@ class _SessionTraffic:
     upstream_started: bool = False
     combined_poll: CombinedPoll | None = None
     renewal: SessionRenewal | None = None
+    connected_at: float = field(default_factory=time.monotonic)
 
     def note_box_read(self, data: bytes) -> None:
         if data:
@@ -792,6 +793,35 @@ class ProxyServer:
         if self._hybrid_probe == session_id:
             self._hybrid_probe = None
 
+    def _cloud_skip_reason(self) -> str:
+        if self.mode_manager.force_offline_enabled():
+            return "configured_offline_mode"
+        if self._hybrid_probe is not None:
+            return "hybrid_probe_pending"
+        return "hybrid_retry_cooldown"
+
+    def _cloud_failure_superseded(self, traffic: _SessionTraffic, epoch: int) -> bool:
+        """A recovered Cloud supersedes a pending probe or a previous epoch's untouched socket."""
+        if self.mode_manager.is_offline():
+            return False
+        if traffic.probe is not None:
+            return True
+        return (self.mode_manager.is_hybrid_mode() and not traffic.started
+                and epoch != self.mode_manager.cloud_epoch)
+
+    def _record_unverified_cloud_end(self, reason: str, started: bool) -> str:
+        phase = "before_valid_reply" if started else "before_exchange"
+        detail = f"{reason}_{phase}"
+        if reason == "box_first_frame_timeout":
+            # No complete BOX request reached Cloud. Keep the next recovery attempt eligible.
+            return detail
+        if reason == "reply_timeout":
+            self.cloud_timeouts += 1
+        else:
+            self.cloud_errors += 1
+        self.mode_manager.record_failure(reason=detail)
+        return detail
+
     def _record_cloud_connect_error(
         self, exc: OSError, conn_id: int, peer: str, session_id: str,
     ) -> tuple[str, bool]:
@@ -861,6 +891,7 @@ class ProxyServer:
 
         try:
             if self._claim_cloud_attempt(session_id):
+                cloud_epoch = self.mode_manager.cloud_epoch
                 try:
                     cloud_reader, cloud_writer = await self._open_cloud_connection()
                 except OSError as exc:
@@ -899,25 +930,21 @@ class ProxyServer:
 
                     cloud_disconnect_reason = cloud_reason
                     box_disconnect_reason = f"cloud_{cloud_reason}"
-                    cloud_read_failures = {"eof", "read_error"}
-                    upstream_failed = cloud_reason in cloud_read_failures | {"box_first_frame_timeout", "reply_timeout"}
-                    if (upstream_failed and not traffic.cloud_verified and traffic.probe is not None
-                            and not self.mode_manager.is_offline()):
-                        # A different session already proved that the Cloud recovered.
+                    fallback_candidate = cloud_reason in {
+                        "eof", "read_error", "box_first_frame_timeout", "reply_timeout",
+                    }
+                    if (fallback_candidate and not traffic.cloud_verified
+                            and self._cloud_failure_superseded(traffic, cloud_epoch)):
                         return
-                    if (upstream_failed and not traffic.cloud_verified
+                    if (fallback_candidate and not traffic.cloud_verified
                             and (not traffic.started or self.mode_manager.is_hybrid_mode())):
-                        phase = "before_valid_reply" if traffic.started else "before_exchange"
-                        cloud_disconnect_reason = f"{cloud_reason}_{phase}"
-                        if cloud_reason == "reply_timeout":
-                            self.cloud_timeouts += 1
-                        elif cloud_reason in cloud_read_failures:
-                            self.cloud_errors += 1
-                        self.mode_manager.record_failure(reason=cloud_disconnect_reason)
+                        cloud_disconnect_reason = self._record_unverified_cloud_end(
+                            cloud_reason, traffic.started,
+                        )
                     elif cloud_reason == "read_error":
                         self.cloud_errors += 1
 
-                    if (not upstream_failed or traffic.started or box_writer.is_closing()
+                    if (not fallback_candidate or traffic.started or box_writer.is_closing()
                             or not self.mode_manager.is_hybrid_mode()):
                         return
                     box_disconnect_reason = f"offline_fallback_{cloud_disconnect_reason}"
@@ -940,7 +967,7 @@ class ProxyServer:
                 box_disconnect_reason = "offline_mode"
                 if self.telemetry_collector is not None:
                     self.telemetry_collector.record_offline_event(
-                        reason="configured_offline_mode",
+                        reason=self._cloud_skip_reason(),
                         local_ack=True,
                         mode=str(self.mode_manager.runtime_mode.value),
                     )
@@ -1423,7 +1450,8 @@ class ProxyServer:
         while True:
             try:
                 data = await cloud_reader.read(4096)
-            except (asyncio.IncompleteReadError, OSError):
+            except (asyncio.IncompleteReadError, OSError) as exc:
+                self._log_cloud_read_failure(flow, exc)
                 return "read_error"
             try:
                 terminal = await self._relay_cloud_read(data, flow)
@@ -1431,6 +1459,17 @@ class ProxyServer:
                 return "box_write_error"
             if terminal is not None:
                 return terminal
+
+    def _log_cloud_read_failure(self, flow: _CloudBoxFlow, exc: Exception) -> None:
+        traffic = flow.traffic
+        if traffic is not None and not traffic.cloud_verified and self.mode_manager.is_hybrid_mode():
+            logger.info(
+                "Hybrid upstream read failed error=%s errno=%s elapsed_ms=%.1f "
+                "box_started=%s cloud_started=%s session=%s",
+                type(exc).__name__, getattr(exc, "errno", None),
+                (time.monotonic() - traffic.connected_at) * 1000,
+                traffic.box_started, traffic.cloud_started, flow.session_id,
+            )
 
     async def _relay_cloud_read(self, data: bytes, flow: _CloudBoxFlow) -> str | None:
         traffic = flow.traffic

@@ -2,6 +2,18 @@
 
 <!-- markdownlint-disable MD024 -->
 
+## [2.2.4]
+
+- Po výpadku se může místní ovládání znovu zpřístupnit i bez dalšího zápisu
+  z cloudu. Proxy ověří nový profil `ver` ze šesti různých čerstvých rámců
+  stejného boxu. Pokud zná verzi firmwaru, musí box potvrdit i její shodu.
+- Proxy potřebuje dříve potvrzený a uložený formát příkazu. Pokud ho starší
+  verze už smazala nebo jsou údaje v rozporu, je potřeba nový potvrzený
+  zápis z cloudu. Staré příkazy se při obnově znovu neodesílají.
+- V hybridním režimu už čekání na první data boxu neprodlužuje interval
+  pro návrat ke cloudu. Ukončení starého prázdného spojení po úspěšném
+  návratu už nepřepne proxy zpět do místního režimu.
+
 ## [2.2.3]
 
 - Pokud DNS vrátí pro cloud adresu a port samotné proxy, doplněk se už

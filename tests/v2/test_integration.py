@@ -399,7 +399,11 @@ async def test_hybrid_recovery_waits_for_delayed_complete_box_frame(make_config)
 
 @pytest.mark.enable_socket
 @pytest.mark.asyncio
-async def test_hybrid_recovery_first_frame_timeout_preserves_idle_box_for_local_ack(make_config) -> None:
+async def test_hybrid_recovery_first_frame_timeout_preserves_idle_box_for_local_ack(
+    make_config, monkeypatch,
+) -> None:
+    clock = Clock()
+    monkeypatch.setattr("proxy.mode.time", SimpleNamespace(time=clock, monotonic=clock))
     cloud_closed = asyncio.Event()
     cloud_data = asyncio.Queue()
 
@@ -411,15 +415,61 @@ async def test_hybrid_recovery_first_frame_timeout_preserves_idle_box_for_local_
             writer.close()
             await writer.wait_closed()
 
-    async with _live_proxy(make_config, cloud_peer, cloud_ack_timeout=2,
+    async with _live_proxy(make_config, cloud_peer, cloud_ack_timeout=2, hybrid_retry_interval=60,
                            hybrid_box_first_frame_timeout=0.05) as (proxy, port):
         proxy.mode_manager.record_failure("test setup")
+        last_failure = proxy.mode_manager.last_offline_time
+        clock.step(61)
         async with _live_box(port) as box:
             await asyncio.wait_for(cloud_closed.wait(), 0.5)
             assert cloud_data.get_nowait() == b""
             await _expect_local_table_ack(*box, temp=26)
             assert proxy.mode_manager.runtime_mode.value == "offline"
             assert proxy.cloud_timeouts == 0
+            assert proxy.mode_manager.fail_count == 1
+            assert proxy.mode_manager.last_offline_time == last_failure
+            assert proxy.mode_manager.should_try_cloud()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", ["fin", "rst"])
+@pytest.mark.parametrize("forwarded", [False, True], ids=["idle", "unanswered_table"])
+async def test_hybrid_old_socket_after_verified_recovery(
+    make_config, dummy_writer_factory, disconnect, forwarded,
+) -> None:
+    proxy = ProxyServer(make_config(proxy_mode="hybrid"))
+    box = asyncio.StreamReader()
+    old_cloud = asyncio.StreamReader()
+    old_writer = dummy_writer_factory()
+    new_cloud = asyncio.StreamReader()
+    new_cloud.feed_data(build_frame("<Result>ACK</Result>").encode())
+    new_cloud.feed_eof()
+    if forwarded:
+        box.feed_data(_frame("tbl_actual", TEST_BOX, Temp=25))
+    streams = [(old_cloud, old_writer), (new_cloud, dummy_writer_factory())]
+    with (
+        patch.object(proxy, "_open_cloud_connection", side_effect=streams),
+        patch.object(proxy, "_pipe_box_offline", return_value=None) as fallback,
+    ):
+        async with asyncio.timeout(2):
+            old = asyncio.create_task(proxy._handle_box_connection(box, dummy_writer_factory()))
+            try:
+                while not proxy.is_cloud_connected() or (forwarded and not old_writer.written):
+                    await asyncio.sleep(0)
+                proxy.mode_manager.record_failure("other socket failed")
+                await proxy._handle_box_connection(asyncio.StreamReader(), dummy_writer_factory())
+                assert not proxy.mode_manager.is_offline()
+                if disconnect == "rst":
+                    old_cloud.set_exception(ConnectionResetError())
+                else:
+                    old_cloud.feed_eof()
+                await old
+            finally:
+                old.cancel()
+                await asyncio.gather(old, return_exceptions=True)
+    assert proxy.mode_manager.is_offline() is forwarded
+    assert proxy.mode_manager.fail_count == int(forwarded)
+    fallback.assert_not_awaited()
 
 
 @pytest.mark.enable_socket
@@ -485,6 +535,7 @@ async def test_hybrid_unanswered_recovery_probe_keeps_other_box_connection_local
             await writer.wait_closed()
 
     async with _live_proxy(make_config, cloud_peer, cloud_ack_timeout=5) as (proxy, port):
+        collector = proxy.telemetry_collector = MagicMock()
         proxy.mode_manager.record_failure("test setup")
         async with _live_box(port) as (_reader, writer):
             writer.write(request)
@@ -493,6 +544,8 @@ async def test_hybrid_unanswered_recovery_probe_keeps_other_box_connection_local
 
             async with _live_box(port) as other_box:
                 await _expect_local_table_ack(*other_box, temp=26)
+            reason = collector.record_offline_event.call_args.kwargs["reason"]
+            assert reason == "hybrid_probe_pending"
             assert cloud_connections == 1
             assert proxy.mode_manager.runtime_mode.value == "offline"
             assert proxy.mode_manager.fail_count == 1
@@ -520,6 +573,7 @@ async def test_hybrid_unanswered_recovery_probe_times_out_without_local_replay(m
     async with _live_proxy(
         make_config, cloud_peer, hybrid_retry_interval=60, cloud_ack_timeout=0.25,
     ) as (proxy, port):
+        collector = proxy.telemetry_collector = MagicMock()
         proxy.mode_manager.record_failure("test setup")
         clock.now += 61
         async with _live_box(port) as (reader, writer):
@@ -532,6 +586,7 @@ async def test_hybrid_unanswered_recovery_probe_times_out_without_local_replay(m
         assert proxy.mode_manager.fail_count == 2
         async with _live_box(port) as box:
             await _expect_local_table_ack(*box, temp=26)
+        assert collector.record_offline_event.call_args.kwargs["reason"] == "hybrid_retry_cooldown"
         assert cloud_connections == 1
 
 

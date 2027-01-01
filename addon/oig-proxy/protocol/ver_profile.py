@@ -371,6 +371,8 @@ class _DeviceProof:
     basis: frozenset[int] = frozenset()
     firmware: _Sample | None = None
     samples: deque[_Sample] = field(default_factory=lambda: deque(maxlen=256))
+    early_polls: deque[_Sample] = field(default_factory=lambda: deque(maxlen=256))
+    early_settings: deque[_Sample] = field(default_factory=lambda: deque(maxlen=256))
     seen: dict[tuple[int, int, float], float] = field(default_factory=dict)
     latest_box: float = 0
     cutoff: float = 0
@@ -471,6 +473,13 @@ class VerProfiles:
             _LOGGER.warning("Ignoring invalid retained wire profile state")
             return {}, False
 
+    def _durable_enrollments(self) -> dict[str, _Enrollment]:
+        # A restart must not silently erase unresolved live Cloud evidence.
+        return {
+            device: item for device, item in self._enrollments.items()
+            if device not in self._proofs or not self._proofs[device].early_settings
+        }
+
     def _save_enrollments(self, *, invalidate_on_failure: bool = True) -> bool:
         path = self._state_path
         if path is None:
@@ -479,7 +488,7 @@ class VerProfiles:
         records = {
             device: {"N": item.profile.zero_count, "K": item.profile.xor_key,
                      "firmware": item.firmware, "include_tto": item.include_tto}
-            for device, item in self._enrollments.items()
+            for device, item in self._durable_enrollments().items()
         }
         temporary = None
         try:
@@ -514,6 +523,7 @@ class VerProfiles:
         return True
 
     def _discard_enrollment(self, device_id: str) -> None:
+        self._proofs[device_id].early_settings.clear()
         if self._enrollments.pop(device_id, None) is not None or self._archive_registry_cold:
             # Preserve the initialized registry, even when the last entry is removed.
             self._archive_registry_cold = False
@@ -525,7 +535,8 @@ class VerProfiles:
         self.status(device_id)
 
     def _retire(self, device_id: str, proof: _DeviceProof, reason: str) -> None:
-        self._discard_enrollment(device_id)
+        self._invalidate_proof_context(device_id, proof, reason)
+        _LOGGER.info("Reset BOX wire evidence for %s reason=%s", device_id, reason)
         proof.ambiguous_layout = False
         proof.clock_epoch += 1
         proof.clock_readings.clear()
@@ -533,12 +544,52 @@ class VerProfiles:
         proof.clock_step_back = False
         self._reset_native_proof(device_id, proof, reason)
 
+    def _invalidate_proof_context(self, device_id: str, proof: _DeviceProof, reason: str) -> None:
+        # A divergent BOX frame invalidates live proof, not an acknowledged
+        # layout. A firmware or Cloud contradiction revokes both.
+        if reason in {"profile_changed", "unsupported_profile"} and device_id in self._enrollments:
+            # DT has one-second precision. Never qualify from an outage backlog.
+            proof.cutoff = max(proof.cutoff, int(self._clock()))
+        else:
+            self._discard_enrollment(device_id)
+
+    def _recover_layout(self, device_id: str, proof: _DeviceProof, now: float) -> None:
+        """Bind a previously acknowledged Setting layout to a newly qualified BOX model."""
+        existing = self._enrollments.get(device_id)
+        candidate = proof.candidate
+        if (existing is None or candidate is None or candidate == existing.profile
+                or proof.ambiguous_layout or self._native_reason(proof, now) != "ready"):
+            return
+        # A known firmware must be corroborated after a rotation. An isolated
+        # poll, an old report or a different device cannot supply this proof.
+        if existing.firmware is not None:
+            firmware = proof.firmware
+            if (firmware is None or not self._fresh(firmware, now) or not firmware.matches(candidate)
+                    or self._firmware_value(firmware) != existing.firmware):
+                return
+        if not all(sample.matches(candidate) for sample in proof.samples if self._fresh(sample, now)):
+            return
+        if self._commit_rotation(device_id, existing, candidate):
+            _LOGGER.info("Requalified previously confirmed Setting layout from fresh BOX evidence for %s", device_id)
+
+    def _commit_rotation(self, device_id: str, existing: _Enrollment, candidate: VerProfile) -> bool:
+        pending = self._proofs[device_id].early_settings
+        validated = tuple(pending)
+        pending.clear()
+        self._enrollments[device_id] = replace(existing, profile=candidate)
+        if not self._save_enrollments(invalidate_on_failure=False):
+            pending.extend(validated)
+            self._enrollments[device_id] = existing
+            return False
+        return True
+
     def _reset_native_proof(self, device_id: str, proof: _DeviceProof, reason: str) -> None:
         proof.epoch += 1
         proof.candidate = None
         proof.basis = frozenset()
         proof.firmware = None
         proof.samples.clear()
+        proof.early_polls.clear()
         proof.cutoff = max(proof.cutoff, proof.latest_box)
         proof.ready = proof.ever_ready = False
         proof.block = reason
@@ -827,12 +878,23 @@ class VerProfiles:
             if latest.at >= proof.cutoff:
                 proof.samples.append(latest)
             return
-        if model is not None:
+        if model is not None and self._consistent_recovery(device_id, proof, model, now):
             proof.candidate = model
             proof.basis = frozenset(basis_states)
-            enrollment = self._enrollments.get(device_id)
-            if enrollment is not None and enrollment.profile != model:
-                self._discard_enrollment(device_id)
+
+    def _consistent_recovery(self, device_id: str, proof: _DeviceProof, model: VerProfile, now: float) -> bool:
+        """Check evidence received before enough dated samples existed to select a model."""
+        if any(not item.matches(model) for item in proof.early_settings):
+            self._retire(device_id, proof, "cloud_profile_changed")
+            return False
+        if any(not item.matches(model) for item in proof.early_polls if self._fresh(item, now)):
+            self._retire(device_id, proof, "profile_changed")
+            return False
+        proof.early_polls.clear()
+        if proof.early_settings and self._enrollments[device_id].profile == model:
+            proof.early_settings.clear()
+            self._save_enrollments()
+        return True
 
     def _observe_firmware(
         self, device_id: str, proof: _DeviceProof, sample: _Sample, flow: _Flow | None,
@@ -868,6 +930,17 @@ class VerProfiles:
             bound = _Sample(poll.wire, min(poll.at, dated.at), poll.session)
             self._remember_firmware(device_id, proof, bound)
 
+    def _observe_poll(self, device_id: str, proof: _DeviceProof, sample: _Sample, flow: _Flow | None) -> None:
+        if proof.candidate is not None and not sample.matches(proof.candidate):
+            self._retire(device_id, proof, "profile_changed")
+        if proof.candidate is None and proof.samples and device_id in self._enrollments:
+            proof.early_polls.append(sample)
+        if flow is not None:
+            flow.last_native = sample
+        if sample.wire.fields["Result"] == "IsNewFW":
+            self._observe_firmware(device_id, proof, sample, flow)
+            self._recover_layout(device_id, proof, sample.at)
+
     def observe_box(self, raw: bytes, session_id: str | None) -> int | None:
         """Consume native BOX evidence and expose a qualified counter if present."""
         wire = _parse(raw, allow_repeated_identity=True)
@@ -892,13 +965,7 @@ class VerProfiles:
         proof = self._proofs[device_id]
         self.status(device_id)
         if result in BOX_POLL_RESULTS:
-            if proof.candidate is not None and not wire.matches(proof.candidate):
-                self._retire(device_id, proof, "profile_changed")
-            sample = _Sample(wire, now, session_id)
-            if flow is not None:
-                flow.last_native = sample
-            if result == "IsNewFW":
-                self._observe_firmware(device_id, proof, sample, flow)
+            self._observe_poll(device_id, proof, _Sample(wire, now, session_id), flow)
             return None
 
         if not fields.get("TblName") or fields.get("Reason") != "Table":
@@ -936,6 +1003,7 @@ class VerProfiles:
             if not fields.get("SW"):
                 self._bind_firmware_poll(device_id, proof, flow)
         self._learn(device_id, proof, now)
+        self._recover_layout(device_id, proof, now)
         if self.status(device_id).profile is not None:
             return _positive_counter(fields.get("ID_Set", ""))
         return None
@@ -989,16 +1057,9 @@ class VerProfiles:
             if future_cloud_stamp is None:
                 return
             stamp = now
-        existing = self._enrollments.get(device_id)
-        if existing is not None and include_tto != existing.include_tto and future_cloud_stamp is None:
-            self._withdraw_layout(device_id, proof)
-            return
-        profile = proof.candidate
+        setting = _Sample(wire, stamp, session_id)
+        profile = self._check_cloud_model(device_id, proof, setting, include_tto, future_cloud_stamp)
         if profile is None:
-            return
-        if not wire.matches(profile):
-            if future_cloud_stamp is None:
-                self._retire(device_id, proof, "cloud_profile_changed")
             return
         if (occupied or include_tto is None
                 or self._native_reason(proof, now) != "ready" or not flow.last_native.matches(profile)
@@ -1007,9 +1068,35 @@ class VerProfiles:
         if future_cloud_stamp is not None:
             proof.future_cloud_highwater = future_cloud_stamp
         self.status(device_id)
-        flow.pending = _Pending(
-            _Sample(wire, stamp, session_id), now, proof.epoch, include_tto, future_cloud_stamp,
-        )
+        flow.pending = _Pending(setting, now, proof.epoch, include_tto, future_cloud_stamp)
+
+    def _check_cloud_model(
+        self, device_id: str, proof: _DeviceProof, setting: _Sample,
+        include_tto: bool | None, future_cloud_stamp: float | None,
+    ) -> VerProfile | None:
+        existing = self._enrollments.get(device_id)
+        if existing is not None and include_tto != existing.include_tto and future_cloud_stamp is None:
+            self._withdraw_layout(device_id, proof)
+            return None
+        profile = proof.candidate
+        if profile is None:
+            if existing is not None and future_cloud_stamp is None:
+                self._defer_setting(device_id, proof, setting)
+            return None
+        if not setting.matches(profile):
+            if future_cloud_stamp is None:
+                self._retire(device_id, proof, "cloud_profile_changed")
+            return None
+        return profile
+
+    def _defer_setting(self, device_id: str, proof: _DeviceProof, setting: _Sample) -> None:
+        """Keep unresolved Settings through BOX resets, never evict a possible contradiction."""
+        if len(proof.early_settings) == proof.early_settings.maxlen:
+            self._withdraw_layout(device_id, proof)
+            return
+        proof.early_settings.append(setting)
+        if len(proof.early_settings) == 1:
+            self._save_enrollments()
 
     def _observe_cloud_clock(self, flow: _Flow, wire: _Wire, clock_poll: tuple[_Sample, float]) -> None:
         proof = self._proofs.get(flow.device_id)
@@ -1068,7 +1155,8 @@ class VerProfiles:
         if flow is None or flow.quarantined or flow.pending is None:
             return
         fields = _receipt_fields(wire)
-        if fields is None or fields.get("Result") == "NACK" or fields.get("ID_Device", flow.device_id) != flow.device_id:
+        if (fields is None or fields.get("Result") == "NACK"
+                or fields.get("ID_Device", flow.device_id) != flow.device_id):
             flow.pending = None
             return
         if fields.get("Reason") != "Setting":
@@ -1090,12 +1178,17 @@ class VerProfiles:
             raw_box_stamp = stamp + proof.clock_offset
             if not -2 <= raw_box_stamp - pending.future_cloud_stamp <= _SESSION_WINDOW:
                 return
-        existing = self._enrollments.get(flow.device_id)
+        self._confirm_layout(flow.device_id, proof, profile, pending.include_tto)
+
+    def _confirm_layout(
+        self, device_id: str, proof: _DeviceProof, profile: VerProfile, include_tto: bool,
+    ) -> None:
+        existing = self._enrollments.get(device_id)
         if existing is not None:
-            if existing.profile != profile or existing.include_tto != pending.include_tto:
-                self._withdraw_layout(flow.device_id, proof)
+            if existing.include_tto != include_tto:
+                self._withdraw_layout(device_id, proof)
+            elif existing.profile != profile:
+                self._commit_rotation(device_id, existing, profile)
         elif len(self._enrollments) < _MAX_DEVICES:
-            self._enrollments[flow.device_id] = _Enrollment(
-                profile, self._firmware_value(proof.firmware), pending.include_tto,
-            )
+            self._enrollments[device_id] = _Enrollment(profile, self._firmware_value(proof.firmware), include_tto)
             self._save_enrollments()
