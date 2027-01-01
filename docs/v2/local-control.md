@@ -43,7 +43,16 @@ příslušnou entitou `_cfg`. Po restartu nebo aktualizaci proxy ověří kontro
 součet `ver` z čerstvých rámců boxu. Formát a počítadlo zápisů může využít
 ze zachovaných dat nebo obnovit z doloženého cloudového zápisu v archivu rámců.
 Při obnově z archivu použije i časový posun ověřený z čerstvých rámců.
-Po změně profilu potřebuje potvrzený zápis odpovídající novému profilu.
+Při změně kontrolního součtu se zápis dočasně zablokuje. Pokud proxy už
+zná potvrzený formát příkazu pro stejný box, může místní ovládání obnovit
+bez nového cloudového zápisu. Potřebuje šest různých čerstvých rámců
+tabulek, které souhlasí s jedním profilem. Pokud měla u daného boxu
+uloženou verzi firmwaru, při změně součtu si ověří i její shodu.
+Po změně firmwaru nebo při rozporném formátu příkazu vyžaduje nové
+ověření s cloudem. Příkazy zneplatněné změnou profilu se při obnově
+znovu neodešlou. Pokud starší verze potvrzený formát již odstranila,
+bude k jeho získání potřeba nový potvrzený zápis z cloudu.
+
 V hybridním režimu může proxy při posunutém čase použít čas z běžných
 odpovědí cloudu. Profil `ver` dál ověřuje z čerstvých rámců boxu.
 Pokud diagnostika dál hlásí `cloud_evidence_pending`, proveďte jednu běžnou

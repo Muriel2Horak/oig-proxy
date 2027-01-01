@@ -40,9 +40,18 @@ transaction for this Box. The scan covers up to seven days and 250,000
 retained frames. It reads the archive without editing it and preserves
 higher outbound counters seen after the qualifying exchange.
 
-A reported firmware change, checksum mismatch, or conflicting Setting
-layout requires new qualification. Telemetry continues while the proxy
-gathers evidence. A fresh offline installation without a verified archive
+An inconsistent BOX checksum retires the current proof and invalidates
+queued writes. Only the previously confirmed layout for that BOX can be
+reused. The new checksum must match six distinct fresh native table states,
+including three independent of the initial sample. When firmware is known,
+a rotation requires a fresh matching firmware report. The proxy persists
+the qualified profile before enabling the new checksum. A reported firmware
+change or contradictory Cloud evidence revokes the retained layout.
+A Cloud Setting observed before a model is available suspends persistent
+recovery for that BOX until the evidence agrees. Restarting during this
+interval requires a new confirmed Cloud Setting. A previously revoked
+layout cannot be restored by upgrading alone.
+Telemetry continues throughout. A fresh offline installation without a verified archive
 exchange waits for a confirmed Cloud Setting before accepting local writes.
 Check `control_ver_ready` and `control_ver_reason` in the proxy status.
 
