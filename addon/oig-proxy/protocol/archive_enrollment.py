@@ -17,8 +17,8 @@ import xml.etree.ElementTree as ET  # nosec B405
 from .ver_profile import (
     BOX_POLL_RESULTS, VerProfile, _FIRMWARE_ID, _MAX_CLOCK_ADVANCE, _SESSION_WINDOW,
     _SETTING_REPLY_ECHOES, _Sample, _Wire, _future_cloud_timestamp, _parse,
-    _receipt_fields, _setting_layout, confirmed_profile, is_plain_poll, recent_protocol_timestamp,
-    setting_counters,
+    _receipt_fields, _setting_layout, confirmed_profile, is_plain_poll, is_timer_ack,
+    recent_protocol_timestamp, setting_counters, setting_event_stamp,
 )
 
 _ARCHIVE_DAYS = 7
@@ -84,6 +84,21 @@ class _Bracket:
     ack: _Packet
     cloud_conn_id: int | None = None
     setting: _Packet | None = None
+    event: _Packet | None = None
+
+    def accepts_cloud(self, packet: _Packet) -> bool:
+        """A separate cloud response consumes the pending poll or timer exchange."""
+        if self.event is not None and packet.wire.fields.get("Reason") != "Setting":
+            return False
+        return packet.conn_id != self.ack.conn_id and self.cloud_conn_id in (None, packet.conn_id)
+
+    def receipt_stamp(self, setting: _Packet) -> float | None:
+        """A timer is not an identity. Use the distinct dated BOX event instead."""
+        if self.event is not None:
+            return setting_event_stamp(
+                setting.wire, self.event.wire, setting.capture_time, self.event.capture_time,
+            )
+        return recent_protocol_timestamp(self.ack.wire.fields.get("Rdt", ""), self.ack.capture_time)
 
 
 @dataclass(frozen=True)
@@ -194,6 +209,30 @@ def _ack_receipt_matches(setting: _Packet, ack: _Packet) -> bool:
     )
 
 
+def _matched_times(setting: _Packet, bracket: _Bracket, offset: float) -> bool:
+    if bracket.event is not None:
+        tsec = recent_protocol_timestamp(
+            setting.wire.fields.get("TSec", ""), setting.capture_time, utc=True,
+        )
+        return tsec is not None and setting.capture_time - tsec <= _SESSION_WINDOW
+    return _ack_times_match(setting, bracket.ack, 0.0) or (
+        offset > 0 and _ack_times_match(setting, bracket.ack, offset)
+    )
+
+
+def _can_interleave(direction: str, packet: _Packet, event: _Packet) -> bool:
+    """Only allow normal table traffic and the cloud END after the timer ACK."""
+    fields = packet.wire.fields
+    if fields.get("Reason") == "Setting":
+        return False
+    result = fields.get("Result")
+    if direction == _BOX_DIRECTION:
+        return (packet.conn_id == event.conn_id and result is None
+                and fields.get("Reason") == "Table" and bool(fields.get("TblName")))
+    return (packet.conn_id != event.conn_id
+            and (result == "ACK" or (direction == _CLOUD_DIRECTION and result == "END")))
+
+
 def _firmware_table_time(source: str, capture_time: float, box_clock_offset: float) -> float | None:
     stamp = recent_protocol_timestamp(source, capture_time)
     if stamp is not None or box_clock_offset <= 0:
@@ -243,13 +282,13 @@ class _PlainEvidence:
         # Keep only the values needed by matches(), not entire archived payloads.
         self.attempts.append(replace(wire, fields={}))
 
-    def confirm(self, setting: _Packet, ack: _Packet) -> VerProfile | None:
+    def confirm(self, setting: _Packet, bracket: _Bracket) -> VerProfile | None:
         msg_id = int(setting.wire.fields["ID"])
-        stamp = recent_protocol_timestamp(ack.wire.fields["Rdt"], ack.capture_time)
+        stamp = bracket.receipt_stamp(setting)
         if stamp is None or stamp in self.receipts or msg_id in self.confirmed:
             return None
         self.receipts.add(stamp)
-        self.latest_ack = max(self.latest_ack, ack.capture_time)
+        self.latest_ack = max(self.latest_ack, bracket.ack.capture_time)
         self.confirmed[msg_id] = _Sample(setting.wire, setting.capture_time, None)
         profile, self.conflict = confirmed_profile(list(self.confirmed.values()), self.attempts)
         return profile
@@ -261,6 +300,7 @@ class _Scan:  # pylint: disable=too-few-public-methods
     def __init__(self, box: _EnrollmentBox) -> None:
         self.box = box
         self.brackets: dict[str, _Bracket] = {}
+        self.events: dict[str, _Packet] = {}
         self.layouts: set[bool] = set()
         self.high_water = (0, 0)
         self.contradiction = False
@@ -293,6 +333,7 @@ class _Scan:  # pylint: disable=too-few-public-methods
             return None
         if (direction in _OUTBOUND and wire.fields.get("ID_Device") == self.box.device_id
                 and wire.fields.get("Reason") == "Setting"):
+            self._timer_command_boundary(endpoint)
             self._observe_outbound(wire)
             if not own_capture or len(self.layouts) > 1:
                 self.contradiction = True
@@ -329,25 +370,71 @@ class _Scan:  # pylint: disable=too-few-public-methods
         if wire is None or wire.ver is not None:
             self.contradiction = True
             return None
+        self._reject_replayed_event(wire)
         return wire if direction == _BOX_DIRECTION else None
+
+    def _timer_command_boundary(self, peer: str | None) -> None:
+        """A later BOX event can also result from this write on another socket."""
+        if self.box.profile is not None:
+            return
+        self.events.clear()
+        for owner, bracket in tuple(self.brackets.items()):
+            if owner != peer and bracket.event is not None and bracket.setting is None:
+                del self.brackets[owner]
+
+    def _reject_replayed_event(self, wire: _Wire) -> None:
+        """Reverse scan reached a copy of the proposed proof before the timer ACK."""
+        if wire.fields.get("TblName") != "tbl_events" or wire.fields.get("Type") != "Setting":
+            return
+        for peer, bracket in tuple(self.brackets.items()):
+            if bracket.event is not None and bracket.event.wire == wire:
+                del self.brackets[peer]
 
     def _should_parse(
         self, direction: str, peer: str | None, data: bytes | None, has_reason_tag: bool,
     ) -> bool:
-        if peer in self.brackets or (peer is None and self.brackets):
+        if self._watching_bracket(peer):
             return True
         if direction in _OUTBOUND:
             return has_reason_tag
         return data is not None and has_reason_tag and _RESULT_TAG in data
 
+    def _watching_bracket(self, peer: str | None) -> bool:
+        if peer is None:
+            return bool(self.events or self.brackets)
+        return peer in self.brackets or peer in self.events
+
     def _break_bracket(self, peer: str | None, own_capture: bool) -> None:
         if peer is None:
             if own_capture:
                 self.brackets.clear()
+                self.events.clear()
         else:
             self.brackets.pop(peer, None)
+            self.events.pop(peer, None)
+
+    def _event_after_ack(self, peer: str, direction: str, packet: _Packet) -> _Packet | None:
+        """Walk backward from a BOX Setting event to one preceding timer ACK."""
+        if self.box.profile is not None:
+            return None
+        event = self.events.pop(peer, None)
+        fields = packet.wire.fields
+        if fields.get("ID_Device", self.box.device_id) != self.box.device_id:
+            return None
+        if (direction == _BOX_DIRECTION and fields.get("TblName") == "tbl_events"
+                and fields.get("Type") == "Setting"):
+            self.events[peer] = packet
+            return None
+        if event is None or not 0 <= event.capture_time - packet.capture_time <= _SESSION_WINDOW:
+            return None
+        if direction == _BOX_DIRECTION and packet.conn_id == event.conn_id and is_timer_ack(packet.wire):
+            return event
+        if _can_interleave(direction, packet, event):
+            self.events[peer] = event
+        return None
 
     def _observe(self, peer: str, direction: str, packet: _Packet) -> _MatchedSetting | None:
+        event = self._event_after_ack(peer, direction, packet)
         wire = packet.wire
         fields = wire.fields
         result = fields.get("Result")
@@ -366,33 +453,28 @@ class _Scan:  # pylint: disable=too-few-public-methods
               and receipt is not None and receipt.get("Reason") == "Setting"):
             self.brackets.pop(peer, None)
             if wire.ver is None or self.box.matches_native(wire):
-                self.brackets[peer] = _Bracket(packet)
+                self.brackets[peer] = _Bracket(packet, event=event)
         elif candidate is not None:
             return self._continue(peer, direction, packet, candidate)
         return None
 
-    def _ack_matches(self, setting: _Packet, ack: _Packet) -> bool:
-        if not _ack_receipt_matches(setting, ack):
-            return False
-        offset = self.box.clock_offset
-        return _ack_times_match(setting, ack, 0.0) or (
-            offset > 0 and _ack_times_match(setting, ack, offset)
-        )
+    def _ack_matches(self, setting: _Packet, bracket: _Bracket) -> bool:
+        return (_ack_receipt_matches(setting, bracket.ack)
+                and _matched_times(setting, bracket, self.box.clock_offset))
 
     def _continue(
         self, peer: str, direction: str, packet: _Packet, bracket: _Bracket
     ) -> _MatchedSetting | None:
         fields = packet.wire.fields
         if direction == _CLOUD_DIRECTION:
-            if (packet.conn_id == bracket.ack.conn_id
-                    or bracket.cloud_conn_id not in (None, packet.conn_id)):
+            if not bracket.accepts_cloud(packet):
                 self.brackets.pop(peer, None)
                 return None
             bracket.cloud_conn_id = packet.conn_id
         if direction in _OUTBOUND and fields.get("Reason") == "Setting":
             if (direction != _CLOUD_DIRECTION or bracket.setting is not None
                     or fields.get("ID_Device") != self.box.device_id
-                    or not self._ack_matches(packet, bracket.ack)):
+                    or not self._ack_matches(packet, bracket)):
                 self.brackets.pop(peer, None)
             else:
                 bracket.setting = packet
@@ -416,7 +498,7 @@ class _Scan:  # pylint: disable=too-few-public-methods
         if self.box.profile is None:
             if not is_plain_poll(poll.wire, self.box.device_id):
                 return None
-            profile = self.plain.confirm(setting, bracket.ack)
+            profile = self.plain.confirm(setting, bracket)
             self.contradiction = self.plain.conflict
             if profile is None:
                 return None

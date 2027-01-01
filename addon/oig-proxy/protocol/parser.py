@@ -37,6 +37,15 @@ def same_setting_value(expected: Any, observed: Any) -> bool:
         return isinstance(expected, str) and expected == observed
 
 
+def matches_remote_setting(content: str, table: str, key: str, value: str) -> bool:
+    """Require one complete remote change, including the requested value."""
+    match = _PARAMETER_CHANGE.fullmatch(content.strip())
+    return (match is not None and match[1] == "Remotely"
+            and (match[2], match[3]) == (table, key)
+            and bool(match[4].strip()) and bool(match[5].strip())
+            and not same_setting_value(match[4], match[5]) and same_setting_value(match[5], value))
+
+
 def parse_parameter_change(event_type: str, content: str) -> tuple[str, str, str | int] | None:
     """Identify an explicit BOX parameter change without attributing a command."""
     mode = parse_mode_start(event_type, content)
