@@ -501,9 +501,14 @@ def confirmed_profile(
 
 def is_timer_ack(wire: _Wire) -> bool:
     """A legacy timer receipt identifies neither the command nor its time."""
-    return (wire.order == ("Result", "Reason", "Tmr", "CRC")
-            and wire.fields["Result"] == "ACK" and wire.fields["Reason"] == "Setting"
-            and _positive_counter(wire.fields["Tmr"]) is not None)
+    return wire.order == tuple(wire.fields) and is_timer_receipt(wire.fields)
+
+
+def is_timer_receipt(fields: dict[str, str]) -> bool:
+    """Recognize the exact ordered timer-only envelope after native frame validation."""
+    return (tuple(fields) == ("Result", "Reason", "Tmr", "CRC")
+            and fields["Result"] == "ACK" and fields["Reason"] == "Setting"
+            and _positive_counter(fields["Tmr"]) is not None)
 
 
 def setting_event_stamp(setting: _Wire, event: _Wire, sent: float, received: float) -> float | None:

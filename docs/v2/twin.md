@@ -97,6 +97,17 @@ matching Box change event. A poll can be forwarded when its frame is part of
 a larger TCP read, repeats the previous bytes, or arrives during another
 write.
 
+For CRC-only boxes, a local `ACK` with `Reason=Setting` and only `Tmr` can
+settle the first command but cannot by itself reopen the connection for
+ordinary writes. The ACK must arrive within the normal ACK deadline.
+Within 60 seconds of transmission, the same box on the same connection
+must then report an exact remote change of the requested parameter and
+value. For local `MODE` only, a matching Factory `HG … Start` also qualifies.
+This exception does not apply to Cloud profile enrollment. Check the event
+time and counter against the pre-write observations. A duplicate ACK cannot
+settle the next command. Matching evidence can cancel an unsent retry, but
+cannot attribute an anonymous reply to a replay already on the wire.
+
 The queue is in memory. Adjacent identical requests are deduplicated, and a
 newer request for the same setting can replace an unsent request. A request
 can wait up to five minutes at the head of the queue, within a 30-minute

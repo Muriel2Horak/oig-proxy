@@ -20,9 +20,9 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from protocol.archive_enrollment import ArchiveEnrollment, scan_archive_enrollment_with_clock
 from protocol.frames import build_setting_frame, czech_local_datetime_from_epoch
-from protocol.parser import parse_parameter_change, same_setting_value
+from protocol.parser import matches_remote_setting, parse_mode_start, parse_parameter_change, same_setting_value
 from protocol.ver_profile import (
-    ProfileStatus, VerProfile, VerProfiles, native_frame_fields, parse_setting_reply, qualified_poll,
+    ProfileStatus, VerProfile, VerProfiles, is_timer_receipt, native_frame_fields, parse_setting_reply, qualified_poll,
 )
 from settings_constraints import AC_CHARGE_CONTROL, PowerControlLimits, is_setting_allowed, validate_setting_value
 from telemetry.settings_audit import (
@@ -148,6 +148,7 @@ class _LocalInflight:
     wire_box: _BoxObservation | None = None
     box_clock_epoch: int = 0
     cloud_generation: int = 0
+    cloud_revision: int = 0
     legacy_cloud_generation: int = 0
     injected_at: float | None = None
     injected_wall_dt: datetime | None = None
@@ -156,6 +157,7 @@ class _LocalInflight:
     retain_receipt: bool = False
     online_poll: bytes | None = None
     early_mode_transition: _EarlyModeTransition | None = None
+    requires_timer_pair: bool = False
     readback_only: bool = False
     repeated_sa: bool = False
 
@@ -175,6 +177,16 @@ class _OnlineReceipt:
     retry_audit_id: str | None = None
     replayed_targets: frozenset[tuple[str, str]] = frozenset()
     readback_only: bool = False
+    timer_confirmed: bool = False
+    timer_pending: bool = False
+
+
+@dataclass(frozen=True)
+class _TimerAck:
+    """Keep the original immutable write after an anonymous ACK, never a queue entry."""
+
+    context: _LocalInflight
+    received_at: float
 
 
 @dataclass(frozen=True)
@@ -188,6 +200,15 @@ class _PollSlot:
     def repeats_receipt(self, online_poll: bytes) -> bool:
         return self.previous is not None and online_poll == self.previous.poll and not self.readback_only
 
+    @property
+    def follows_timer(self) -> bool:
+        return self.previous is not None and self.previous.timer_confirmed
+
+    def blocked_for_writes(self, quarantine: set[str | None]) -> bool:
+        return not self.readback_only and (
+            self.session_id in quarantine or self.previous is not None and self.previous.timer_pending
+        )
+
 
 @dataclass(frozen=True)
 class _EventOwner:
@@ -199,11 +220,11 @@ class _EventOwner:
 
 class TwinDelivery:
     """Manages delivery of pending settings to BOX via proxy.
-    
+
     Session-level tracking ensures only one setting is in-flight per TCP session.
     Cloud-initiated settings take priority over local queue.
     """
-    
+
     def __init__(
         self,
         twin_queue: TwinQueue,
@@ -265,6 +286,7 @@ class TwinDelivery:
         self._used_local_sessions: set[str] = set()
         self._online_sa_sessions: set[str] = set()
         self._online_receipts: dict[str, _OnlineReceipt] = {}
+        self._timer_acks: dict[str, _TimerAck] = {}
         self._terminal_local_timeouts: dict[str, _SelectedRequest] = {}
         self._retry_pending: dict[str, _LocalInflight] = {}
         self._event_receipts: dict[str, _LocalInflight] = {}
@@ -393,14 +415,14 @@ class TwinDelivery:
             same_reply = local.session_id == cloud.session_id and not cloud.reason_setting_seen
             same_event = (local.device_id == cloud.device_id
                           and (local.request.table, local.request.key) == (cloud.setting.table, cloud.setting.key)
-                          and same_setting_value(
-                                                    local.request.value, cloud.setting.value))
+                          and same_setting_value(local.request.value, cloud.setting.value))
             if same_reply:
                 self._generic_reply_quarantine.add(local.session_id)
             if same_reply or same_event:
-                self._local_inflight = replace(local,
-                    reply_ambiguous=local.reply_ambiguous or same_reply,
-                    event_ambiguous=local.event_ambiguous or same_event)
+                self._local_inflight = replace(
+                    local, reply_ambiguous=local.reply_ambiguous or same_reply,
+                    event_ambiguous=local.event_ambiguous or same_event,
+                )
                 cloud.reply_ambiguous = cloud.reply_ambiguous or same_reply
                 cloud.event_ambiguous = cloud.event_ambiguous or same_event
         for other in self._iter_cloud_pending():
@@ -825,6 +847,11 @@ class TwinDelivery:
         blocked = cloud.device_id if cloud is not None else self._inflight_device_id
         self._twin_queue.expire_waiting(blocked_device_id=blocked)
 
+    def _forget_session_timer(self, session_id: str) -> None:
+        for device, timer in tuple(self._timer_acks.items()):
+            if timer.context.session_id == session_id:
+                del self._timer_acks[device]
+
     def _local_deadline(self, context: _LocalInflight) -> float:
         start = context.injected_at if context.injected_at is not None else context.selected_at
         return start + self._inflight_timeout_s
@@ -1045,7 +1072,7 @@ class TwinDelivery:
             return "cloud_setting_inflight"
         if slot.session_id is None:
             return None
-        if slot.session_id in self._generic_reply_quarantine and not slot.readback_only:
+        if slot.blocked_for_writes(self._generic_reply_quarantine):
             return "reply_quarantine"
         if slot.session_id in self._used_local_sessions and slot.previous is None:
             return "missing_session_receipt"
@@ -1169,7 +1196,7 @@ class TwinDelivery:
         repeated_sa = session_id in self._online_sa_sessions and (source.table, source.key) == _READBACK_SETTING
         self._local_inflight = _LocalInflight(
             request, device_id, now, session_id, status, online_poll=online_poll, readback_only=readback_only,
-            repeated_sa=repeated_sa,
+            repeated_sa=repeated_sa, requires_timer_pair=slot.follows_timer,
         )
         self._inflight_key = (request.table, request.key)
         self._inflight_device_id = device_id
@@ -1303,6 +1330,7 @@ class TwinDelivery:
             self._finish_local()
             raise ValueError("Selected manual request was replaced or cleared before send")
         self._consume_poll_slot(context, previous)
+        self._timer_acks.pop(context.device_id, None)
         identity = self._cloud_pending_key(context.device_id, setting.table, setting.key)
         clock_epoch = self._profiles.box_clock_epoch(context.device_id)
         observation = self._box_observations.get(context.device_id)
@@ -1311,6 +1339,7 @@ class TwinDelivery:
         self._local_inflight = replace(context, wire_dt=stamp, retain_receipt=retain_receipt,
                                        wire_box=observation,
                                        box_clock_epoch=clock_epoch,
+                                       cloud_revision=self._archive_cloud_revision[context.device_id],
                                        cloud_generation=self._cloud_generations[identity],
                                        legacy_cloud_generation=self._legacy_cloud_generation)
         previous_attempt = self._retry_pending.get(context.device_id)
@@ -1502,10 +1531,165 @@ class TwinDelivery:
         self._fence_unqualified_protocol_receipt(session_id, context, result)
 
     def _fence_unqualified_protocol_receipt(self, session_id: str, context: _LocalInflight, result: str) -> None:
+        if self._await_timer_change(session_id, context, result):
+            return
+        self._quarantine_receipt(session_id, context, result)
+
+    def _await_timer_change(self, session_id: str, context: _LocalInflight, result: str) -> bool:
+        # A recoverable timer fence owns only the readback-only slot. Never lift
+        # the generic quarantine, which can also be held by a conflicting write.
+        timer = self._timer_acks.get(context.device_id)
+        if (timer is None or timer.context is not context or result != "ack"
+                or context.online_poll is None or context.wire_dt is None):
+            return False
+        self._online_receipts[session_id] = _OnlineReceipt(
+            context.online_poll, context.device_id, context.profile_status, context.wire_dt,
+            readback_only=True, timer_pending=True,
+        )
+        return True
+
+    def _quarantine_receipt(self, session_id: str, context: _LocalInflight, result: str) -> None:
         self._generic_reply_quarantine.add(session_id)
         identity = context.request.table, context.request.key
         if identity == _READBACK_SETTING or (result == "ack" and identity not in _TRIGGER_ONLY_SETTINGS):
             self._remember_readback_slot(context)
+
+    def _track_timer_ack(self, device: str, session: str, at: float) -> None:
+        """A second identical Tmr is provisional. The normal receipt rules still apply."""
+        context = self._local_inflight
+        if (context is None or not context.profile_status.plain or context.session_id != session
+                or context.device_id != device):
+            return
+        previous = self._online_receipts.get(session)
+        if previous is not None and (previous.retry_audit_id or previous.replayed_targets
+                                     or previous.readback_only or previous.timer_pending):
+            return
+        if (context.injected_at is None or not context.injected_at <= at < self._local_deadline(context)
+                or not self._timer_eligible(context)):
+            return
+        if previous is not None and not context.requires_timer_pair:
+            # Even after a dated receipt a timer cannot identify the next command alone.
+            context = replace(context, requires_timer_pair=True, early_mode_transition=None)
+            self._local_inflight = context
+        self._timer_acks[device] = _TimerAck(context, at)
+
+    def _timer_eligible(self, context: _LocalInflight) -> bool:
+        device = context.device_id
+        return (
+            context.online_poll is not None and not context.requires_wire_echo
+            and not context.request.retried and not context.reply_ambiguous and not context.event_ambiguous
+            and (context.request.table, context.request.key) not in _TRIGGER_ONLY_SETTINGS
+            and context.session_id not in self._generic_reply_quarantine
+            and context.session_id not in self._event_receipts
+            and context.legacy_cloud_generation == self._legacy_cloud_generation
+            and context.cloud_revision == self._archive_cloud_revision[device]
+            and not self.is_cloud_inflight(device) and self.profile_status(device) == context.profile_status
+        )
+
+    def observe_timer_event(
+        self, device_id: str, session_id: str, fields: dict[str, str], counter: int | None,
+        *, received_at: float | None, allow_local_receipt: bool,
+    ) -> None:
+        """Promote one local receipt only on a fresh, attributable BOX transition."""
+        at = time.monotonic() if received_at is None else received_at
+        if allow_local_receipt and is_timer_receipt(fields):
+            self._track_timer_ack(device_id, session_id, at)
+            return
+        timer = self._timer_acks.get(device_id)
+        if timer is None or timer.context.session_id != session_id:
+            return
+        context = timer.context
+        if (context.injected_at is None or at - context.injected_at > _CLOUD_OBSERVATION_TIMEOUT_S
+                or fields.get("Result") in {"ACK", "NACK"}):
+            del self._timer_acks[device_id]
+            return
+        if counter is None or fields.get("TblName") != "tbl_events":
+            return
+        self._pair_timer_event(timer, session_id, fields, counter, at, allow_local_receipt)
+
+    def _pair_timer_event(
+        self, timer: _TimerAck, session_id: str, fields: dict[str, str], counter: int,
+        at: float, allow_local_receipt: bool,
+    ) -> None:
+        context = timer.context
+        kind, content = fields.get("Type", ""), fields.get("Content", "")
+        if kind == "Change":
+            change = parse_parameter_change(kind, content)
+            if change is not None and change[:2] == (context.request.table, context.request.key):
+                del self._timer_acks[context.device_id]
+            return
+        mode = parse_mode_start(kind, content)
+        if kind != "Setting" and mode is None:
+            return
+        del self._timer_acks[context.device_id]
+        if (not allow_local_receipt or at < timer.received_at
+                or not self._timer_eligible(context) or not self._timer_matches(context, fields, mode)):
+            return
+        self._confirm_timer_event(context, session_id, fields, counter, mode)
+
+    @staticmethod
+    def _timer_matches(context: _LocalInflight, fields: dict[str, str], mode: int | None) -> bool:
+        request = context.request
+        if (fields.get("ID_Device") != context.device_id or fields.get("ID_SubD", "0") != "0"
+                or fields.get("Reason") != "Table" or "Result" in fields or "ver" in fields):
+            return False
+        if mode is not None:
+            return (request.table, request.key) == _MODE_SETTING and same_setting_value(mode, request.value)
+        return matches_remote_setting(fields.get("Content", ""), request.table, request.key, str(request.value))
+
+    def _confirm_timer_event(
+        self, context: _LocalInflight, session: str, fields: dict[str, str], counter: int, mode: int | None,
+    ) -> None:
+        request = context.request
+        device = context.device_id
+        stamp = self._device_time(fields.get("DT"))
+        local = self._local_box_time(device, fields.get("DT"))
+        if (stamp is None or local is None or context.online_poll is None or context.wire_dt is None
+                or not self._timer_time_matches(context, local, counter)):
+            return
+        base, token = self._event_tokens(device, request.table, request.key, request.value, stamp, counter)
+        if base in self._consumed_event_bases or token in self._consumed_event_counters:
+            return
+        receipt = _OnlineReceipt(
+            context.online_poll, device, context.profile_status, max(local, context.wire_dt), timer_confirmed=True,
+        )
+        if context.requires_timer_pair:
+            active = context is self._local_inflight
+            if not active and not (self._retry_pending.get(device) is context and self._cancel_queued_retry(context)):
+                return
+            self._online_receipts[session] = receipt
+            self._record_local_event(context, request.value, stamp, counter,
+                                     "mode_start" if mode is not None else "setting_event")
+            if active:
+                self._finish_local()
+            return
+        previous = self._online_receipts.get(session)
+        if previous is not None and previous.timer_pending and previous.poll == context.online_poll:
+            # The first ACK already emitted a terminal result. Only upgrade its poll slot.
+            self._consume_event(device, request.table, request.key, request.value, stamp, counter)
+            self._online_receipts[session] = receipt
+
+    def _timer_time_matches(self, context: _LocalInflight, stamp: datetime, counter: int) -> bool:
+        baseline = context.wire_box
+        current = self._box_observations.get(context.device_id)
+        if (baseline is None or current is None or current.session_id != context.session_id
+                or context.wire_dt is None or stamp.tzinfo is not None or current.source_dt.tzinfo is not None
+                or current.epoch != baseline.epoch or not self._local_event_epoch_current(context, counter)):
+            return False
+        return (
+            counter > baseline.highwater and counter >= current.highwater
+            and stamp > baseline.latest_source_dt and stamp >= current.latest_source_dt
+            and context.wire_dt - _RECEIPT_CLOCK_SKEW <= stamp
+            and stamp <= czech_local_datetime_from_epoch(int(time.time())) + _RECEIPT_CLOCK_SKEW
+        )
+
+    def _local_transition_context(self, session_id: str | None) -> _LocalInflight | None:
+        context = self._local_receipt_context(session_id)
+        if (context is not None and context.requires_timer_pair
+                and (context.request.table, context.request.key) not in _TRIGGER_ONLY_SETTINGS):
+            # Only the strict timer path may pair this event with the anonymous reply.
+            return None
+        return context
 
     def acknowledge_local_event(self, device_id: str, table: str, key: str,
                                 value: Any, source_dt: str | None = None,
@@ -1515,7 +1699,7 @@ class TwinDelivery:
                                 received_at: float | None = None) -> bool:
         """Accept only uniquely attributable, unconsumed value-bearing BOX evidence."""
         self.poll_timeouts()
-        context = self._local_receipt_context(session_id)
+        context = self._local_transition_context(session_id)
         stamp = self._device_time(source_dt)
         if context is None or stamp is None:
             return False
@@ -1697,7 +1881,8 @@ class TwinDelivery:
         self.poll_timeouts()
         queued_attempt = self._retry_pending.get(device_id)
         if self._local_inflight is None and queued_attempt is not None:
-            if queued_attempt.session_id != session_id or queued_attempt.injected_wall_dt is None:
+            if (queued_attempt.session_id != session_id or queued_attempt.injected_wall_dt is None
+                    or queued_attempt.requires_timer_pair):
                 return False
             stamp = self._device_time(source_dt)
             if stamp is None:
@@ -1733,6 +1918,13 @@ class TwinDelivery:
         late = context is not self._local_inflight
         if late and not self._cancel_queued_retry(context):
             return False
+        self._record_local_event(context, value, stamp, event_id_set, evidence)
+        self._remember_event_receipt(context)
+        return True if late else self._finish_local()
+
+    def _record_local_event(
+        self, context: _LocalInflight, value: Any, stamp: datetime, event_id_set: int | None, evidence: str,
+    ) -> None:
         request = context.request
         setting = request.as_setting()
         self._consume_event(context.device_id, request.table, request.key, value, stamp, event_id_set)
@@ -1740,8 +1932,6 @@ class TwinDelivery:
                                 SettingStep.ACK_TBL_EVENTS, confirmed_value=value,
                                 session_id=context.session_id or "")
         self._emit_result(setting, "ack", source="local", evidence=evidence)
-        self._remember_event_receipt(context)
-        return True if late else self._finish_local()
 
     def _remember_event_receipt(self, context: _LocalInflight) -> None:
         if context.session_id is None:
@@ -1769,6 +1959,7 @@ class TwinDelivery:
 
     def clear_session(self, session_id: str) -> None:
         self._profiles.close_session(session_id)
+        self._forget_session_timer(session_id)
         self._cloud_legacy_sessions.discard(session_id)
         self._used_local_sessions.discard(session_id)
         self._online_sa_sessions.discard(session_id)
@@ -1889,6 +2080,7 @@ class TwinDelivery:
             self._emit_result(pending.setting, "timeout", source="cloud", evidence="no_ack", reason="shutdown")
             self._remove_cloud_pending(pending)
         self._retry_pending.clear()
+        self._timer_acks.clear()
         self._twin_queue.clear(reason="shutdown")
         self._event_receipts.clear()
 
@@ -1975,6 +2167,7 @@ class TwinDelivery:
     ) -> None:
         """Create audit-backed inflight state for a cloud-originated setting."""
         self._expire_cloud_pending()
+        self._timer_acks.pop(device_id, None)
         self._cloud_generations[self._cloud_pending_key(device_id, table, key)] += 1
 
         fields = native_frame_fields(raw_text.encode("utf-8"), allow_repeated_identity=False)
@@ -2103,19 +2296,23 @@ class TwinDelivery:
         stamp = self._device_time(source_dt)
         if stamp is None:
             return None
-        owner = self._event_owner(device_id, table, key, confirmed_value, stamp, event_id_set, session_id, previous_value)
+        owner = self._event_owner(
+            device_id, table, key, confirmed_value, stamp, event_id_set, session_id, previous_value,
+        )
         if owner is None or owner.source != "cloud":
             return None
         match = owner.request
         self._consume_event(device_id, table, key, confirmed_value, stamp, event_id_set)
-        self.record_ack_tbl_events(match.setting, match.device_id,
-                                  confirmed_value=confirmed_value, session_id=session_id)
+        self.record_ack_tbl_events(
+            match.setting, match.device_id, confirmed_value=confirmed_value, session_id=session_id,
+        )
         self._emit_result(match.setting, "ack", source="cloud", evidence="setting_event")
         self._remove_cloud_pending(match)
         return match.setting, match.device_id
 
     def set_cloud_inflight(self, session_id: str | None = None) -> None:
         """Mark the legacy cloud handling flag for a single transport session."""
+        self._timer_acks.clear()
         self._legacy_cloud_generation += 1
         self._cloud_legacy_sessions.add(session_id)
 

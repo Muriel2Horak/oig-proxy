@@ -1,5 +1,15 @@
 <!-- markdownlint-disable MD025 -->
 
+# 2.2.7
+
+- U boxů, které potvrzují místní příkazy bez časové značky, už druhá
+  změna nemusí čekat na nové spojení. Jakmile box potvrdí příkaz a na
+  stejném spojení ohlásí odpovídající změnu, proxy může poslat další
+  požadavek při nejbližším vhodném dotazu boxu.
+- Při přepínání režimu stačí po takovém potvrzení i zpráva o spuštění
+  požadovaného režimu, například `HG I Start` pro Home 1. Samotné
+  opakované potvrzení bez času další změnu nepotvrdí.
+
 # 2.2.6
 
 - U některých boxů zůstalo místní ovládání ve stavu `cloud_evidence_pending`,
