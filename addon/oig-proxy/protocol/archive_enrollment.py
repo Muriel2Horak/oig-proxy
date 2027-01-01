@@ -16,8 +16,9 @@ import xml.etree.ElementTree as ET  # nosec B405
 
 from .ver_profile import (
     BOX_POLL_RESULTS, VerProfile, _FIRMWARE_ID, _MAX_CLOCK_ADVANCE, _SESSION_WINDOW,
-    _SETTING_REPLY_ECHOES, _Wire, _future_cloud_timestamp, _parse, _receipt_fields,
-    _setting_layout, recent_protocol_timestamp,
+    _SETTING_REPLY_ECHOES, _Sample, _Wire, _future_cloud_timestamp, _parse,
+    _receipt_fields, _setting_layout, confirmed_profile, is_plain_poll, recent_protocol_timestamp,
+    setting_counters,
 )
 
 _ARCHIVE_DAYS = 7
@@ -28,6 +29,7 @@ _OFFLINE_DIRECTION = "box_to_proxy"
 _INBOUND = {_BOX_DIRECTION, _OFFLINE_DIRECTION}
 _CLOUD_DIRECTION = "cloud_to_box"
 _OUTBOUND = {_CLOUD_DIRECTION, "proxy_to_box"}
+_DIRECTIONS = _INBOUND | _OUTBOUND
 _REASON_TAG = b"<Reason"
 _RESULT_TAG = b"<Result"
 _LEGACY_WEATHER_HEADER = b"<Frame><Reason>Weather</Reason><Result>Weather</Result>"
@@ -42,6 +44,7 @@ class ArchiveEnrollment:
     id_set: int
     accepted_at: float
     firmware: str | None = None
+    profile: VerProfile | None = None
 
 
 @dataclass(frozen=True)
@@ -67,8 +70,13 @@ class _FirmwareReport:
 @dataclass(frozen=True)
 class _EnrollmentBox:
     device_id: str
-    profile: VerProfile
+    profile: VerProfile | None
     clock_offset: float
+
+    def matches_native(self, wire: _Wire) -> bool:
+        if self.profile is None:
+            return wire.ver is None
+        return wire.matches(self.profile)
 
 
 @dataclass
@@ -130,16 +138,6 @@ def _capture_time(stamp: object) -> float | None:
         return parsed.timestamp() if parsed.tzinfo is not None else None
     except (ValueError, OverflowError):
         return None
-
-
-def _counters(fields: dict[str, str]) -> tuple[int, int] | None:
-    msg_id = fields.get("ID", "")
-    id_set = fields.get("ID_Set", "")
-    for value, maximum in ((msg_id, 2**31 - 1), (id_set, 9_999_999_999)):
-        if not (value.isascii() and value.isdecimal() and len(value) <= 10
-                and 0 < int(value) <= maximum):
-            return None
-    return int(msg_id), int(id_set)
 
 
 def _complete_frame(data: bytes | None) -> bool:
@@ -215,7 +213,7 @@ def _reported_firmware(
     data = _raw_bytes(row.raw, row.encoded, row.length)
     wire = (_parse(data, allow_repeated_identity=True)
             if data is not None and (b"<Fw" in data or b"<SW" in data) else None)
-    if wire is None or wire.fields.get("ID_Device") != box.device_id or not wire.matches(box.profile):
+    if wire is None or wire.fields.get("ID_Device") != box.device_id or not box.matches_native(wire):
         return None
     fields = wire.fields
     stamp: float | None = capture_time
@@ -231,6 +229,32 @@ def _reported_firmware(
     return _FirmwareReport((min(stamp, capture_time), row.row_id), value)
 
 
+class _PlainEvidence:
+    """Keep cloud receipts separate from attempts on a CRC-only BOX transport."""
+
+    def __init__(self) -> None:
+        self.attempts: list[_Wire] = []
+        self.confirmed: dict[int, _Sample] = {}
+        self.receipts: set[float] = set()
+        self.latest_ack = 0.0
+        self.conflict = False
+
+    def record(self, wire: _Wire) -> None:
+        # Keep only the values needed by matches(), not entire archived payloads.
+        self.attempts.append(replace(wire, fields={}))
+
+    def confirm(self, setting: _Packet, ack: _Packet) -> VerProfile | None:
+        msg_id = int(setting.wire.fields["ID"])
+        stamp = recent_protocol_timestamp(ack.wire.fields["Rdt"], ack.capture_time)
+        if stamp is None or stamp in self.receipts or msg_id in self.confirmed:
+            return None
+        self.receipts.add(stamp)
+        self.latest_ack = max(self.latest_ack, ack.capture_time)
+        self.confirmed[msg_id] = _Sample(setting.wire, setting.capture_time, None)
+        profile, self.conflict = confirmed_profile(list(self.confirmed.values()), self.attempts)
+        return profile
+
+
 class _Scan:  # pylint: disable=too-few-public-methods
     """Walk backward so any later candidate or missing evidence fences recovery."""
 
@@ -240,39 +264,31 @@ class _Scan:  # pylint: disable=too-few-public-methods
         self.layouts: set[bool] = set()
         self.high_water = (0, 0)
         self.contradiction = False
+        self.plain = _PlainEvidence()
 
     def _observe_outbound(self, wire: _Wire) -> None:
         """Account for every exact later outbound Setting, including unconfirmed attempts."""
         layout = _setting_layout(wire)
-        counters = _counters(wire.fields)
-        if layout is None or counters is None or not wire.matches(self.box.profile):
+        counters = setting_counters(wire.fields)
+        if layout is None or counters is None or not self._outbound_matches(wire):
             self.contradiction = True
             return
         self.layouts.add(layout)
         self.high_water = max(self.high_water[0], counters[0]), max(self.high_water[1], counters[1])
+
+    def _outbound_matches(self, wire: _Wire) -> bool:
+        if self.box.profile is None:
+            self.plain.record(wire)
+            return True
+        return wire.matches(self.box.profile)
 
     def observe_row(self, row: _CaptureRow, capture_time: float) -> _MatchedSetting | None:
         """Classify one capture record and inspect bytes where they can affect proof."""
         direction = row.direction
         endpoint = row.peer if _valid_peer(row.peer) else None
         own_capture = row.device in (self.box.device_id, None, "unknown")
-        if direction == _BOX_DIRECTION and not own_capture:
-            self._break_bracket(endpoint, own_capture)
-            return None
-        if direction is None or (direction not in _OUTBOUND and direction != _BOX_DIRECTION):
-            self._break_bracket(endpoint, own_capture)
-            self.contradiction = own_capture and direction != _OFFLINE_DIRECTION
-            return None
-        data = _raw_bytes(row.raw, row.encoded, row.length)
-        has_reason_tag = data is not None and _REASON_TAG in data
-        if not self._should_parse(direction, endpoint, data, has_reason_tag):
-            if direction in _OUTBOUND and own_capture and not _complete_frame(data):
-                self.contradiction = True
-            return None
-        wire = _parse(data, allow_repeated_identity=direction == _BOX_DIRECTION) if data else None
-        if wire is None:
-            if direction in _OUTBOUND and own_capture and _may_hide_setting(data):
-                self.contradiction = True
+        wire = self._read_wire(row, endpoint, own_capture)
+        if direction is None or wire is None:
             self._break_bracket(endpoint, own_capture)
             return None
         if (direction in _OUTBOUND and wire.fields.get("ID_Device") == self.box.device_id
@@ -284,6 +300,36 @@ class _Scan:  # pylint: disable=too-few-public-methods
             self._break_bracket(endpoint, own_capture)
             return None
         return self._observe(endpoint, direction, _Packet(capture_time, row.task, wire, row.row_id))
+
+    def _read_wire(self, row: _CaptureRow, endpoint: str | None, own_capture: bool) -> _Wire | None:
+        direction = row.direction
+        if direction is None or direction not in _DIRECTIONS:
+            self.contradiction = own_capture
+            return None
+        if direction in _INBOUND and not own_capture:
+            return None
+        data = _raw_bytes(row.raw, row.encoded, row.length)
+        if self.box.profile is None and direction in _INBOUND:
+            return self._plain_capture(data, direction)
+        if direction == _OFFLINE_DIRECTION:
+            return None
+        has_reason_tag = data is not None and _REASON_TAG in data
+        if not self._should_parse(direction, endpoint, data, has_reason_tag):
+            if direction in _OUTBOUND and own_capture and not _complete_frame(data):
+                self.contradiction = True
+            return None
+        wire = _parse(data, allow_repeated_identity=direction == _BOX_DIRECTION) if data else None
+        if wire is None and direction in _OUTBOUND and own_capture and _may_hide_setting(data):
+            self.contradiction = True
+        return wire
+
+    def _plain_capture(self, data: bytes | None, direction: str) -> _Wire | None:
+        # Offline frames can contradict the transport but cannot prove delivery.
+        wire = _parse(data, allow_repeated_identity=True) if data else None
+        if wire is None or wire.ver is not None:
+            self.contradiction = True
+            return None
+        return wire if direction == _BOX_DIRECTION else None
 
     def _should_parse(
         self, direction: str, peer: str | None, data: bytes | None, has_reason_tag: bool,
@@ -319,7 +365,7 @@ class _Scan:  # pylint: disable=too-few-public-methods
         elif (direction == _BOX_DIRECTION and result == "ACK"
               and receipt is not None and receipt.get("Reason") == "Setting"):
             self.brackets.pop(peer, None)
-            if wire.ver is None or wire.matches(self.box.profile):
+            if wire.ver is None or self.box.matches_native(wire):
                 self.brackets[peer] = _Bracket(packet)
         elif candidate is not None:
             return self._continue(peer, direction, packet, candidate)
@@ -351,23 +397,37 @@ class _Scan:  # pylint: disable=too-few-public-methods
             else:
                 bracket.setting = packet
         elif direction == _BOX_DIRECTION:
-            changed_model = packet.wire.ver is not None and not packet.wire.matches(self.box.profile)
+            changed_model = packet.wire.ver is not None and not self.box.matches_native(packet.wire)
             if packet.conn_id != bracket.ack.conn_id or changed_model:
                 self.brackets.pop(peer, None)
             elif fields.get("Result") in BOX_POLL_RESULTS:
                 self.brackets.pop(peer, None)
-                setting = bracket.setting
-                if (setting is not None and packet.wire.matches(self.box.profile)
-                        and fields.get("ID_Device") == self.box.device_id
-                        and 0 <= setting.capture_time - packet.capture_time <= _SESSION_WINDOW
-                        and len(self.layouts) == 1):
-                    layout = _setting_layout(setting.wire)
-                    if layout is not None:
-                        return _MatchedSetting(
-                            ArchiveEnrollment(layout, *self.high_water, bracket.ack.capture_time),
-                            (bracket.ack.capture_time, bracket.ack.row_id),
-                        )
+                return self._complete(packet, bracket)
         return None
+
+    def _complete(self, poll: _Packet, bracket: _Bracket) -> _MatchedSetting | None:
+        setting = bracket.setting
+        if (setting is None or poll.wire.fields.get("ID_Device") != self.box.device_id
+                or not 0 <= setting.capture_time - poll.capture_time <= _SESSION_WINDOW
+                or len(self.layouts) != 1):
+            return None
+        profile = None
+        accepted_at = bracket.ack.capture_time
+        if self.box.profile is None:
+            if not is_plain_poll(poll.wire, self.box.device_id):
+                return None
+            profile = self.plain.confirm(setting, bracket.ack)
+            self.contradiction = self.plain.conflict
+            if profile is None:
+                return None
+            accepted_at = self.plain.latest_ack
+        elif not self.box.matches_native(poll.wire):
+            return None
+        # Fence firmware changes from the oldest receipt needed for this proof.
+        return _MatchedSetting(
+            ArchiveEnrollment(next(iter(self.layouts)), *self.high_water, accepted_at, profile=profile),
+            (bracket.ack.capture_time, bracket.ack.row_id),
+        )
 
 
 _READ = """
@@ -449,7 +509,7 @@ def scan_archive_enrollment(
 
 
 def scan_archive_enrollment_with_clock(
-    path: str | Path, device_id: str, profile: VerProfile, *, cutoff: float, box_clock_offset: float,
+    path: str | Path, device_id: str, profile: VerProfile | None, *, cutoff: float, box_clock_offset: float,
 ) -> ArchiveEnrollment | None:
     """Scan a bounded read-only SQLite snapshot before the exclusive UTC cutoff.
 
@@ -457,6 +517,8 @@ def scan_archive_enrollment_with_clock(
     identify a pipe, so the Box poll and ACK must share a task while the
     intervening Cloud Setting must use one different Cloud task.
     The offset comes from current, independently qualified Box frames.
+    A missing profile selects the CRC-only BOX path, requiring independent
+    confirmed Cloud Settings instead of an already qualified BOX profile.
     """
     try:
         end = datetime.fromtimestamp(cutoff, timezone.utc).replace(microsecond=0)

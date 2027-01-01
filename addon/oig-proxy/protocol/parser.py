@@ -13,8 +13,8 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 logger = logging.getLogger(__name__)
-_MODE_BY_EVENT = {"I": 0, "II": 1, "III": 2, "IV-UPS": 3}
-_MODE_START = re.compile(r"HG\s+(I|II|III|IV-UPS)\s+Start(?=\s*(?:\(|$))")
+_MODE_BY_EVENT = {"I": 0, "II": 1, "III": 2, "IV": 3, "IV-UPS": 3}
+_MODE_START = re.compile(r"HG\s+(I|II|III|IV(?:-UPS)?)\s+Start(?=\s*(?:\(|$))")
 _PARAMETER_CHANGE = re.compile(
     r"(Remotely|Input)\s*:\s*(tbl_[A-Za-z0-9_]+)\s*/\s*([A-Za-z0-9_]+)"
     r"\s*:\s*\[([^\]]*)\]\s*->\s*\[([^\]]*)\]"
@@ -47,6 +47,7 @@ def parse_parameter_change(event_type: str, content: str) -> tuple[str, str, str
     if match is None or match[1] != prefix or same_setting_value(match[4], match[5]):
         return None
     return match[2], match[3], match[5]
+
 
 # Fieldy které se přeskočí při parsování dat
 _SKIP_FIELDS = frozenset({

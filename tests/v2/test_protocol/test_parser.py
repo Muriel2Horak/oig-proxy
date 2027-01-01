@@ -1,5 +1,18 @@
 """Testy pro protocol/parser.py (OIG Proxy v2)."""
-from protocol.parser import parse_xml_frame
+from protocol.parser import parse_parameter_change, parse_xml_frame
+
+
+def test_home_ups_start_event_variants():
+    """Both UPS spellings identify a confirmed mode change."""
+    for event in ("HG IV Start (Load:729W, PV:0W)", "HG IV-UPS  Start"):
+        assert parse_parameter_change("Factory", event) == ("tbl_box_prms", "MODE", 3)
+
+
+def test_home_ups_requires_factory_start():
+    """Status messages and unrelated events must not confirm a UPS transition."""
+    for event in ("HG IV (Load:748W)", "HG IV Started", "HG IV-X Start", "HG IV-UPS Stop"):
+        assert parse_parameter_change("Factory", event) is None
+    assert parse_parameter_change("Setting", "HG IV Start") is None
 
 
 def test_parse_tbl_actual_basic():
