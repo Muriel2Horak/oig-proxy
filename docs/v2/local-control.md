@@ -74,12 +74,21 @@ stejného formátu. Nejprve je hledá v místním archivu. Pokud tam nejsou,
 počká na běžné změny z aplikace OIG, které box potvrdí. Není nutné
 zapínat DEBUG ani měnit parametry jen kvůli ověření.
 
-Některé boxy posílají potvrzení bez času. Od verze 2.2.6 proxy v takovém
-případě čeká ještě na zprávu boxu o změně stejného parametru na požadovanou
+Některé boxy posílají potvrzení bez času. Při ověřování profilu proxy od
+verze 2.2.6 čeká ještě na zprávu boxu o změně stejného parametru na požadovanou
 hodnotu. Obě zprávy musí přijít po konkrétním příkazu na stejném spojení.
 Pokud už máte v místním archivu dvě takto potvrzené změny, po aktualizaci
 nejprve počkejte na čerstvá data boxu a zkontrolujte stav profilu.
 Proxy při ověřování příkazy z archivu znovu neodesílá.
+
+Od verze 2.2.7 mohou tyto boxy přijmout více místních příkazů na jednom
+spojení. Po potvrzení bez času musí na stejném spojení přijít i čerstvá
+zpráva o změně na požadovanou hodnotu. Jen u režimu stačí i zpráva
+o spuštění zvoleného režimu, například `HG II Start` pro Home 2.
+Další požadavek z fronty pak může odejít při příštím vhodném dotazu
+boxu. Samotné opakované potvrzení bez času další změnu nepotvrdí.
+Pro ověření profilu z cloudových příkazů je vždy potřeba přesná událost
+`Setting`, pokud potvrzení neobsahuje čas.
 
 U režimu boxu, proudu, přetoků a povolených fázových korekcí uvidíte senzor
 pro čtení a vedle něj ovladač s příponou `_cfg`. Oba používají stav hlášený

@@ -1738,6 +1738,9 @@ class ProxyServer:
             return None
 
         counter = delivery.observe_box_profile(frame_bytes, session_id, device_id)
+        delivery.observe_timer_event(
+            device_id, session_id, fields, counter, received_at=received_at, allow_local_receipt=allow_local_receipt,
+        )
         if counter is not None:
             await self._observe_box_event(
                 delivery, fields, device_id, session_id, counter, allow_local_receipt=allow_local_receipt,
